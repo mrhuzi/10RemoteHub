@@ -281,7 +281,7 @@ internal fun InstalledAppPickerSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = Color.White,
+        containerColor = rh(0xFFFFFFFF, 0xFF1C1C1E),
     ) {
         Column(
             modifier = Modifier
@@ -290,7 +290,7 @@ internal fun InstalledAppPickerSheet(
                 .padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text(title, fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color(0xFF111827))
+            Text(title, fontSize = 18.sp, fontWeight = FontWeight.Bold, color = rh(0xFF111827, 0xFFF2F2F7))
             OutlinedTextField(
                 value = query,
                 onValueChange = { query = it },
@@ -300,14 +300,14 @@ internal fun InstalledAppPickerSheet(
                 modifier = Modifier.fillMaxWidth(),
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedBorderColor = Color(0xFF0A84FF),
-                    unfocusedBorderColor = Color(0xFFE5E7EB),
+                    unfocusedBorderColor = rh(0xFFE5E7EB, 0xFF3A3A3C),
                 ),
             )
             if (filtered.isEmpty()) {
                 Text(
                     text = if (apps.isEmpty()) "正在读取已安装应用列表…" else "没有找到匹配的应用",
                     fontSize = 13.sp,
-                    color = Color(0xFF5B606A),
+                    color = rh(0xFF5B606A, 0xFFAEAEB2),
                     modifier = Modifier.padding(vertical = 24.dp),
                 )
             } else {
@@ -328,21 +328,21 @@ internal fun InstalledAppPickerSheet(
                                     text = app.label,
                                     fontSize = 15.sp,
                                     fontWeight = FontWeight.Medium,
-                                    color = Color(0xFF111827),
+                                    color = rh(0xFF111827, 0xFFF2F2F7),
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 Text(
                                     text = app.packageName,
                                     fontSize = 11.sp,
-                                    color = Color(0xFF5B606A),
+                                    color = rh(0xFF5B606A, 0xFFAEAEB2),
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
                             Text("选择 ›", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF0A84FF))
                         }
-                        HorizontalDivider(color = Color(0xFFE5E7EB), thickness = 0.6.dp)
+                        HorizontalDivider(color = rh(0xFFE5E7EB, 0xFF3A3A3C), thickness = 0.6.dp)
                     }
                 }
             }
@@ -476,7 +476,7 @@ internal fun GestureActionPickerSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = Color.White,
+        containerColor = rh(0xFFFFFFFF, 0xFF1C1C1E),
     ) {
         Column(
             modifier = Modifier
@@ -502,7 +502,7 @@ internal fun GestureActionPickerSheet(
                             text = keyName.ifBlank { binding.keyName },
                             fontSize = 18.sp,
                             fontWeight = FontWeight.Bold,
-                            color = Color(0xFF111827),
+                            color = rh(0xFF111827, 0xFFF2F2F7),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -514,7 +514,7 @@ internal fun GestureActionPickerSheet(
                                 "全局默认 · $codeHint"
                             },
                             fontSize = 12.sp,
-                            color = if (editingLayer != null) Color(0xFF0A84FF) else Color(0xFF5B606A),
+                            color = if (editingLayer != null) Color(0xFF0A84FF) else rh(0xFF5B606A, 0xFFAEAEB2),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -526,7 +526,7 @@ internal fun GestureActionPickerSheet(
                         ) {
                             Surface(
                                 shape = RoundedCornerShape(8.dp),
-                                color = if (showRenameField) Color(0xFFEBF4FF) else Color(0xFFF3F4F6),
+                                color = if (showRenameField) rh(0xFFEBF4FF, 0xFF12304F) else rh(0xFFF3F4F6, 0xFF2C2C2E),
                                 modifier = Modifier.clickable { showRenameField = !showRenameField },
                             ) {
                                 Text(
@@ -534,14 +534,14 @@ internal fun GestureActionPickerSheet(
                                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Medium,
-                                    color = if (showRenameField) Color(0xFF0A84FF) else Color(0xFF374151),
+                                    color = if (showRenameField) Color(0xFF0A84FF) else rh(0xFF374151, 0xFFD1D1D6),
                                 )
                             }
                             TextButton(
                                 onClick = onDeleteBinding,
                                 contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                             ) {
-                                Text("删除", color = Color(0xFFDC2626), fontSize = 13.sp)
+                                Text("删除", color = rh(0xFFDC2626, 0xFFFF453A), fontSize = 13.sp)
                             }
                         }
                     }
@@ -557,7 +557,7 @@ internal fun GestureActionPickerSheet(
                         modifier = Modifier.fillMaxWidth(),
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedBorderColor = Color(0xFF0A84FF),
-                            unfocusedBorderColor = Color(0xFFE5E7EB),
+                            unfocusedBorderColor = rh(0xFFE5E7EB, 0xFF3A3A3C),
                         ),
                     )
                 }
@@ -565,7 +565,7 @@ internal fun GestureActionPickerSheet(
                 if (isHoldExclusive) {
                     Surface(
                         shape = RoundedCornerShape(10.dp),
-                        color = Color(0xFFEBF4FF),
+                        color = rh(0xFFEBF4FF, 0xFF12304F),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Row(
@@ -597,7 +597,7 @@ internal fun GestureActionPickerSheet(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(12.dp))
-                            .background(Color(0xFFF3F4F6))
+                            .background(rh(0xFFF3F4F6, 0xFF2C2C2E))
                             .padding(4.dp),
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
@@ -612,7 +612,7 @@ internal fun GestureActionPickerSheet(
                                 modifier = Modifier
                                     .weight(1f)
                                     .clip(RoundedCornerShape(9.dp))
-                                    .background(if (selected) Color.White else Color.Transparent)
+                                    .background(if (selected) rh(0xFFFFFFFF, 0xFF3A3A3C) else Color.Transparent)
                                     .clickable { activeSlot = slot }
                                     .padding(vertical = 8.dp),
                                 horizontalArrangement = Arrangement.Center,
@@ -622,7 +622,7 @@ internal fun GestureActionPickerSheet(
                                     text = slot.label,
                                     fontSize = 14.sp,
                                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                    color = if (selected) Color(0xFF111827) else Color(0xFF5B606A),
+                                    color = if (selected) rh(0xFF111827, 0xFFF2F2F7) else rh(0xFF5B606A, 0xFFAEAEB2),
                                 )
                                 if (hasAction) {
                                     Spacer(modifier = Modifier.width(5.dp))
@@ -639,7 +639,7 @@ internal fun GestureActionPickerSheet(
                 }
             }
 
-            HorizontalDivider(color = Color(0xFFE5E7EB), thickness = 0.75.dp)
+            HorizontalDivider(color = rh(0xFFE5E7EB, 0xFF3A3A3C), thickness = 0.75.dp)
 
             /* ── SCROLLABLE MIDDLE: Active Action Settings + Categorized Action Picker ── */
             Column(
@@ -654,7 +654,7 @@ internal fun GestureActionPickerSheet(
                     AndroidKeyAction.HUD_TOGGLE -> {
                         Surface(
                             shape = RoundedCornerShape(12.dp),
-                            color = Color(0xFFEBF4FF),
+                            color = rh(0xFFEBF4FF, 0xFF12304F),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Column(
@@ -673,7 +673,7 @@ internal fun GestureActionPickerSheet(
                                         "• 按「返回键」或再按一次此键立即关闭",
                                     fontSize = 12.sp,
                                     lineHeight = 18.sp,
-                                    color = Color(0xFF1F2937),
+                                    color = rh(0xFF1F2937, 0xFFE5E5EA),
                                 )
                             }
                         }
@@ -682,7 +682,7 @@ internal fun GestureActionPickerSheet(
                     AndroidKeyAction.NINE_KEY_TOGGLE -> {
                         Surface(
                             shape = RoundedCornerShape(12.dp),
-                            color = Color(0xFFEBF4FF),
+                            color = rh(0xFFEBF4FF, 0xFF12304F),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Column(
@@ -703,7 +703,7 @@ internal fun GestureActionPickerSheet(
                                         "• 返回键有字时退格、无字时退出，并立刻恢复手机原本键盘",
                                     fontSize = 12.sp,
                                     lineHeight = 18.sp,
-                                    color = Color(0xFF1F2937),
+                                    color = rh(0xFF1F2937, 0xFFE5E5EA),
                                 )
                             }
                         }
@@ -712,7 +712,7 @@ internal fun GestureActionPickerSheet(
                     AndroidKeyAction.BOX_NAV_TOGGLE -> {
                         Surface(
                             shape = RoundedCornerShape(12.dp),
-                            color = Color(0xFFEBF4FF),
+                            color = rh(0xFFEBF4FF, 0xFF12304F),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Column(
@@ -732,7 +732,7 @@ internal fun GestureActionPickerSheet(
                                         "• 返回键或再按此键：立即退出框选模式",
                                     fontSize = 12.sp,
                                     lineHeight = 18.sp,
-                                    color = Color(0xFF1F2937),
+                                    color = rh(0xFF1F2937, 0xFFE5E5EA),
                                 )
                             }
                         }
@@ -766,8 +766,8 @@ internal fun GestureActionPickerSheet(
 
                         Surface(
                             shape = RoundedCornerShape(12.dp),
-                            color = Color(0xFFF8FAFC),
-                            border = BorderStroke(1.dp, Color(0xFFE5E7EB)),
+                            color = rh(0xFFF8FAFC, 0xFF242426),
+                            border = BorderStroke(1.dp, rh(0xFFE5E7EB, 0xFF3A3A3C)),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Column(
@@ -778,13 +778,13 @@ internal fun GestureActionPickerSheet(
                                     text = "通用控件采集：进入任意软件把当前屏所有按钮框出来，点一下目标蓝框即可记住控件特征；即使界面排版上下浮动也能自动追着点准。",
                                     fontSize = 12.sp,
                                     lineHeight = 17.5.sp,
-                                    color = Color(0xFF334155),
+                                    color = rh(0xFF334155, 0xFFD1D1D6),
                                 )
 
                                 if (existingSelector != null) {
                                     Surface(
                                         shape = RoundedCornerShape(9.dp),
-                                        color = Color(0xFFECFDF5),
+                                        color = rh(0xFFECFDF5, 0xFF12301B),
                                         modifier = Modifier.fillMaxWidth(),
                                     ) {
                                         Text(
@@ -797,7 +797,7 @@ internal fun GestureActionPickerSheet(
                                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
                                             fontSize = 12.sp,
                                             fontWeight = FontWeight.SemiBold,
-                                            color = Color(0xFF047857),
+                                            color = rh(0xFF047857, 0xFF30D158),
                                         )
                                     }
                                 }
@@ -831,12 +831,12 @@ internal fun GestureActionPickerSheet(
                                         shape = RoundedCornerShape(10.dp),
                                         modifier = Modifier.fillMaxWidth().height(38.dp),
                                     ) {
-                                        Text("去桌面或其他软件采集", fontSize = 12.sp, color = Color(0xFF1F2937))
+                                        Text("去桌面或其他软件采集", fontSize = 12.sp, color = rh(0xFF1F2937, 0xFFE5E5EA))
                                     }
                                 }
 
                                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    Text("或直接填写按钮名称（如：评论、收藏、全屏、发送）", fontSize = 12.sp, color = Color(0xFF5B606A))
+                                    Text("或直接填写按钮名称（如：评论、收藏、全屏、发送）", fontSize = 12.sp, color = rh(0xFF5B606A, 0xFFAEAEB2))
                                     OutlinedTextField(
                                         value = existingSelector?.semanticLabel.orEmpty(),
                                         onValueChange = { kw ->
@@ -861,8 +861,8 @@ internal fun GestureActionPickerSheet(
                                         shape = RoundedCornerShape(10.dp),
                                         modifier = Modifier.fillMaxWidth(),
                                         colors = OutlinedTextFieldDefaults.colors(
-                                            focusedContainerColor = Color.White,
-                                            unfocusedContainerColor = Color.White,
+                                            focusedContainerColor = rh(0xFFFFFFFF, 0xFF2C2C2E),
+                                            unfocusedContainerColor = rh(0xFFFFFFFF, 0xFF2C2C2E),
                                         ),
                                     )
                                 }
@@ -871,7 +871,7 @@ internal fun GestureActionPickerSheet(
                                     Text(
                                         text = pickerNotice,
                                         fontSize = 12.sp,
-                                        color = if (pickerNotice.startsWith("已精准")) Color(0xFF15803D) else Color(0xFFB45309),
+                                        color = if (pickerNotice.startsWith("已精准")) rh(0xFF15803D, 0xFF32D74B) else rh(0xFFB45309, 0xFFFF9F0A),
                                     )
                                 }
                             }
@@ -881,7 +881,7 @@ internal fun GestureActionPickerSheet(
                     AndroidKeyAction.CURSOR_TOGGLE -> {
                         Surface(
                             shape = RoundedCornerShape(12.dp),
-                            color = Color(0xFFEBF4FF),
+                            color = rh(0xFFEBF4FF, 0xFF12304F),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Column(
@@ -902,7 +902,7 @@ internal fun GestureActionPickerSheet(
                                         "• 鼠标模式下，你设好的「豆包语音键」照常能直接按住说话！",
                                     fontSize = 12.sp,
                                     lineHeight = 18.sp,
-                                    color = Color(0xFF1F2937),
+                                    color = rh(0xFF1F2937, 0xFFE5E5EA),
                                 )
                             }
                         }
@@ -948,7 +948,7 @@ internal fun GestureActionPickerSheet(
 
                     AndroidKeyAction.OPEN_URL -> {
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text("网页地址", fontSize = 12.sp, color = Color(0xFF5B606A))
+                            Text("网页地址", fontSize = 12.sp, color = rh(0xFF5B606A, 0xFFAEAEB2))
                             OutlinedTextField(
                                 value = spec.param,
                                 onValueChange = { updateCurrentSpec(spec.copy(param = it, paramLabel = it)) },
@@ -962,7 +962,7 @@ internal fun GestureActionPickerSheet(
 
                     AndroidKeyAction.TYPE_TEXT -> {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("要输入的固定文字", fontSize = 12.sp, color = Color(0xFF5B606A))
+                            Text("要输入的固定文字", fontSize = 12.sp, color = rh(0xFF5B606A, 0xFFAEAEB2))
                             OutlinedTextField(
                                 value = spec.param,
                                 onValueChange = { updateCurrentSpec(spec.copy(param = it)) },
@@ -976,7 +976,7 @@ internal fun GestureActionPickerSheet(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
-                                Text("输入后自动回车 / 发送", fontSize = 14.sp, color = Color(0xFF111827))
+                                Text("输入后自动回车 / 发送", fontSize = 14.sp, color = rh(0xFF111827, 0xFFF2F2F7))
                                 Switch(
                                     checked = spec.sendEnter,
                                     onCheckedChange = { updateCurrentSpec(spec.copy(sendEnter = it)) },
@@ -1031,8 +1031,8 @@ internal fun GestureActionPickerSheet(
 
                         Surface(
                             shape = RoundedCornerShape(12.dp),
-                            color = Color(0xFFF8FAFC),
-                            border = BorderStroke(1.dp, Color(0xFFE5E7EB)),
+                            color = rh(0xFFF8FAFC, 0xFF242426),
+                            border = BorderStroke(1.dp, rh(0xFFE5E7EB, 0xFF3A3A3C)),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Column(
@@ -1043,7 +1043,7 @@ internal fun GestureActionPickerSheet(
                                     text = "使用方法：点下方蓝按钮跳进目标软件 → 先正常翻到你要点的界面 → 点顶部浮窗「点此取点」→ 直接点一下那个图标（如抖音评论按钮）就自动录好跳回来了！",
                                     fontSize = 12.sp,
                                     lineHeight = 17.5.sp,
-                                    color = Color(0xFF334155),
+                                    color = rh(0xFF334155, 0xFFD1D1D6),
                                 )
 
                                 Button(
@@ -1079,7 +1079,7 @@ internal fun GestureActionPickerSheet(
                                             shape = RoundedCornerShape(10.dp),
                                             modifier = Modifier.weight(1f).height(40.dp),
                                         ) {
-                                            Text("去桌面/其他软件", fontSize = 12.sp, color = Color(0xFF1F2937))
+                                            Text("去桌面/其他软件", fontSize = 12.sp, color = rh(0xFF1F2937, 0xFFE5E5EA))
                                         }
                                     }
                                     OutlinedButton(
@@ -1090,7 +1090,7 @@ internal fun GestureActionPickerSheet(
                                         Text(
                                             text = if (isHold) "在本页弹键盘取语音键" else "在本页弹键盘取点",
                                             fontSize = 12.sp,
-                                            color = Color(0xFF1F2937),
+                                            color = rh(0xFF1F2937, 0xFFE5E5EA),
                                         )
                                     }
                                 }
@@ -1100,7 +1100,7 @@ internal fun GestureActionPickerSheet(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .clip(RoundedCornerShape(10.dp))
-                                            .background(Color(0xFFEBF4FF))
+                                            .background(rh(0xFFEBF4FF, 0xFF12304F))
                                             .padding(10.dp),
                                         verticalArrangement = Arrangement.spacedBy(8.dp),
                                     ) {
@@ -1120,17 +1120,17 @@ internal fun GestureActionPickerSheet(
                                                 .fillMaxWidth()
                                                 .focusRequester(testInputFocus),
                                             colors = OutlinedTextFieldDefaults.colors(
-                                                focusedContainerColor = Color.White,
-                                                unfocusedContainerColor = Color.White,
+                                                focusedContainerColor = rh(0xFFFFFFFF, 0xFF2C2C2E),
+                                                unfocusedContainerColor = rh(0xFFFFFFFF, 0xFF2C2C2E),
                                                 focusedBorderColor = Color(0xFF0A84FF),
-                                                unfocusedBorderColor = Color(0xFFCBD5E1),
+                                                unfocusedBorderColor = rh(0xFFCBD5E1, 0xFF5A5A5E),
                                             ),
                                         )
                                     }
                                 }
 
                                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    Text("位置备注名（显示在速查浮层引线上）", fontSize = 12.sp, color = Color(0xFF5B606A))
+                                    Text("位置备注名（显示在速查浮层引线上）", fontSize = 12.sp, color = rh(0xFF5B606A, 0xFFAEAEB2))
                                     OutlinedTextField(
                                         value = spec.paramLabel,
                                         onValueChange = { updateCurrentSpec(spec.copy(paramLabel = it)) },
@@ -1139,8 +1139,8 @@ internal fun GestureActionPickerSheet(
                                         shape = RoundedCornerShape(10.dp),
                                         modifier = Modifier.fillMaxWidth(),
                                         colors = OutlinedTextFieldDefaults.colors(
-                                            focusedContainerColor = Color.White,
-                                            unfocusedContainerColor = Color.White,
+                                            focusedContainerColor = rh(0xFFFFFFFF, 0xFF2C2C2E),
+                                            unfocusedContainerColor = rh(0xFFFFFFFF, 0xFF2C2C2E),
                                         ),
                                     )
                                 }
@@ -1149,26 +1149,26 @@ internal fun GestureActionPickerSheet(
                                     Text(
                                         text = pickerNotice,
                                         fontSize = 12.sp,
-                                        color = if (pickerNotice.startsWith("已精准")) Color(0xFF15803D) else Color(0xFFB45309),
+                                        color = if (pickerNotice.startsWith("已精准")) rh(0xFF15803D, 0xFF32D74B) else rh(0xFFB45309, 0xFFFF9F0A),
                                     )
                                 }
 
                                 Text(
                                     text = "当前记录坐标：$curX, $curY",
                                     fontSize = 12.sp,
-                                    color = Color(0xFF5B606A),
+                                    color = rh(0xFF5B606A, 0xFFAEAEB2),
                                 )
 
                                 if (isHold) {
-                                    HorizontalDivider(color = Color(0xFFE5E7EB), thickness = 0.75.dp)
+                                    HorizontalDivider(color = rh(0xFFE5E7EB, 0xFF3A3A3C), thickness = 0.75.dp)
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.SpaceBetween,
                                     ) {
                                         Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
-                                            Text("点一下开始按住 / 再点一下松手", fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = Color(0xFF111827))
-                                            Text("适合信号源键这类无法物理长按的按钮，或免手累按住说话", fontSize = 11.5.sp, color = Color(0xFF5B606A))
+                                            Text("点一下开始按住 / 再点一下松手", fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = rh(0xFF111827, 0xFFF2F2F7))
+                                            Text("适合信号源键这类无法物理长按的按钮，或免手累按住说话", fontSize = 11.5.sp, color = rh(0xFF5B606A, 0xFFAEAEB2))
                                         }
                                         Switch(
                                             checked = spec.sendEnter,
@@ -1192,22 +1192,22 @@ internal fun GestureActionPickerSheet(
                             AndroidKeyAction.SCREENSHOT,
                         )
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("连续执行的步骤（每步间隔 250ms）", fontSize = 12.sp, color = Color(0xFF5B606A))
+                            Text("连续执行的步骤（每步间隔 250ms）", fontSize = 12.sp, color = rh(0xFF5B606A, 0xFFAEAEB2))
                             steps.forEachIndexed { idx, st ->
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .clip(RoundedCornerShape(10.dp))
-                                        .background(Color(0xFFF3F4F6))
+                                        .background(rh(0xFFF3F4F6, 0xFF2C2C2E))
                                         .padding(horizontal = 12.dp, vertical = 9.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                 ) {
-                                    Text("${idx + 1}. ${st.action.label}", fontSize = 13.sp, color = Color(0xFF111827))
+                                    Text("${idx + 1}. ${st.action.label}", fontSize = 13.sp, color = rh(0xFF111827, 0xFFF2F2F7))
                                     Text(
                                         text = "移除",
                                         fontSize = 12.sp,
-                                        color = Color(0xFFDC2626),
+                                        color = rh(0xFFDC2626, 0xFFFF453A),
                                         modifier = Modifier.clickable {
                                             val next = steps.filterIndexed { i, _ -> i != idx }
                                             updateCurrentSpec(spec.copy(param = AndroidKeyCatalog.serializeMacroSteps(next)))
@@ -1216,12 +1216,12 @@ internal fun GestureActionPickerSheet(
                                 }
                             }
                             if (steps.size < 6) {
-                                Text("点下方追加一步：", fontSize = 12.sp, color = Color(0xFF5B606A))
+                                Text("点下方追加一步：", fontSize = 12.sp, color = rh(0xFF5B606A, 0xFFAEAEB2))
                                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                     quickActions.forEach { qa ->
                                         Surface(
                                             shape = RoundedCornerShape(8.dp),
-                                            color = Color(0xFFEBF4FF),
+                                            color = rh(0xFFEBF4FF, 0xFF12304F),
                                             modifier = Modifier.clickable {
                                                 val next = steps + AndroidMacroStep(qa, delayMs = 250)
                                                 updateCurrentSpec(spec.copy(param = AndroidKeyCatalog.serializeMacroSteps(next)))
@@ -1254,7 +1254,7 @@ internal fun GestureActionPickerSheet(
                     }
                     if (items.isNotEmpty()) {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(groupName, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF5B606A))
+                            Text(groupName, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = rh(0xFF5B606A, 0xFFAEAEB2))
                             FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -1263,7 +1263,7 @@ internal fun GestureActionPickerSheet(
                                     val selected = spec.action == act
                                     Surface(
                                         shape = RoundedCornerShape(10.dp),
-                                        color = if (selected) Color(0xFFEBF4FF) else Color(0xFFF3F4F6),
+                                        color = if (selected) rh(0xFFEBF4FF, 0xFF12304F) else rh(0xFFF3F4F6, 0xFF2C2C2E),
                                         border = if (selected) BorderStroke(1.5.dp, Color(0xFF0A84FF)) else null,
                                         modifier = Modifier.clickable {
                                             val next = if (spec.action == act) spec else AndroidActionSpec(
@@ -1307,7 +1307,7 @@ internal fun GestureActionPickerSheet(
                                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                                             fontSize = 13.sp,
                                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                            color = if (selected) Color(0xFF0A84FF) else Color(0xFF111827),
+                                            color = if (selected) Color(0xFF0A84FF) else rh(0xFF111827, 0xFFF2F2F7),
                                         )
                                     }
                                 }
@@ -1318,11 +1318,11 @@ internal fun GestureActionPickerSheet(
             }
 
             /* ── PINNED BOTTOM FOOTER: Always shows Current Selection + Save button! ── */
-            HorizontalDivider(color = Color(0xFFE5E7EB), thickness = 0.75.dp)
+            HorizontalDivider(color = rh(0xFFE5E7EB, 0xFF3A3A3C), thickness = 0.75.dp)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(Color.White)
+                    .background(rh(0xFFFFFFFF, 0xFF1C1C1E))
                     .navigationBarsPadding()
                     .padding(horizontal = 20.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -1335,13 +1335,13 @@ internal fun GestureActionPickerSheet(
                     Text(
                         text = "当前已选功能",
                         fontSize = 11.sp,
-                        color = Color(0xFF5B606A),
+                        color = rh(0xFF5B606A, 0xFFAEAEB2),
                     )
                     Text(
                         text = buildAssignedSummary(),
                         fontSize = 13.5.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = Color(0xFF111827),
+                        color = rh(0xFF111827, 0xFFF2F2F7),
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )

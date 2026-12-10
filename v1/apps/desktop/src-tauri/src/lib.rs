@@ -646,6 +646,7 @@ fn on_system_ble_voice_event(
         // A saved remote paired to the system with this PnP ID speaks ATV Voice: record it (like
         // the dongle does) and re-sync the link to its settings.
         SystemBleVoiceEvent::Pnp { vendor, product } => {
+            SYSTEM_ATV_SEEN.lock_ok().insert((vendor, product));
             let notes = {
                 let mut eng = rt.engine.lock_ok();
                 let mut lib = eng.library.clone();
@@ -723,6 +724,11 @@ static SYSTEM_BLE_LEARN: AtomicBool = AtomicBool::new(false);
 /// VID:PID of the Bluetooth remote an add flow is testing.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 static SYSTEM_BLE_LEARN_PAIR: Mutex<Option<(u16, u16)>> = Mutex::new(None);
+/// VID:PIDs whose built-in Bluetooth connection exposed the ATV Voice service this run. One
+/// `2717:32B8` batch (system name `RC001`) speaks ATV Voice instead of HID mSBC and needs no dongle.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+static SYSTEM_ATV_SEEN: Mutex<std::collections::BTreeSet<(u16, u16)>> =
+    Mutex::new(std::collections::BTreeSet::new());
 
 /// Open the Mac's own Bluetooth voice link only while the remote in use needs it (or an add flow
 /// tests a Bluetooth remote), so other remotes never trigger the Bluetooth permission prompt.
@@ -1908,7 +1914,22 @@ fn get_diagnostics_bundle(state: State<'_, LiveRuntime>) -> DiagnosticsBundle {
 
 #[tauri::command(async)]
 fn list_detected_devices(state: State<'_, LiveRuntime>) -> Vec<DetectedDevice> {
-    state.platform.list_detected_devices()
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(unused_mut))]
+    let mut devices = state.platform.list_detected_devices();
+    // A remote on the built-in Bluetooth whose voice service the link already found speaks
+    // ATV Voice, whatever its VID:PID usually needs: the add flow then offers its microphone.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        let seen = SYSTEM_ATV_SEEN.lock_ok().clone();
+        for d in devices.iter_mut().filter(|d| {
+            d.voice_protocol.is_none()
+                && !d.id.starts_with("ble:")
+                && seen.contains(&(d.vendor, d.product))
+        }) {
+            d.voice_protocol = Some(VoiceProtocolId::AtvVoice.as_str().to_string());
+        }
+    }
+    devices
 }
 
 /// Read-only: connected HID devices without readable key interfaces (v0.3.1 「没检测到我的设备？」).

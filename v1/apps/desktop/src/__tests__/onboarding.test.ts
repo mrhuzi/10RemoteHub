@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   evaluateOnboardingInitialStep,
   evaluateOnboardingReadiness,
+  isReceiverNeeded,
 } from "../components/OnboardingModal";
 import type { PermissionsSnapshot, RemoteData, SourceStatus } from "../types";
 
@@ -9,7 +10,7 @@ const SAMPLE_REMOTE: RemoteData = {
   id: "r1",
   name: "测试遥控器",
   active_profile_id: "p1",
-  connections: [],
+  connections: [{ transport: "USB", vendor: 0x0416, product: 0x0602 }],
   voice: {
     mic_source: "remote",
     preset: "system_dictation",
@@ -186,5 +187,25 @@ describe("Windows receiver step uses the receiver's own state", () => {
     expect(
       evaluateOnboardingReadiness({ ...base, receiver: { present: false, taken_over: false } }).complete,
     ).toBe(true);
+  });
+  it("skips the takeover step for Bluetooth-only setups even before the receiver state loads", () => {
+    const bt = {
+      ...base,
+      remotes: [{ id: "r1", connections: [{ transport: "蓝牙", vendor: 0x18d1, product: 0x9450 }] }],
+    } as typeof base;
+    for (const receiver of [null, undefined, { present: false, taken_over: false }]) {
+      const r = evaluateOnboardingReadiness({ ...bt, receiver });
+      expect(r.complete).toBe(true);
+      expect(r.pendingCount).toBe(0);
+    }
+    expect(isReceiverNeeded(null, bt.remotes)).toBe(false);
+  });
+
+  it("keeps the takeover step for an added 2.4G receiver remote that is not plugged in", () => {
+    const usb = { ...base, remotes: [SAMPLE_REMOTE] } as typeof base;
+    const r = evaluateOnboardingReadiness({ ...usb, receiver: { present: false, taken_over: false } });
+    expect(r.complete).toBe(false);
+    expect(r.pendingCount).toBe(1);
+    expect(isReceiverNeeded(null, [SAMPLE_REMOTE])).toBe(true);
   });
 });

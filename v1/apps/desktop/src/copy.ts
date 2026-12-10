@@ -188,6 +188,7 @@ export const ACTION_KIND_LABELS: Record<string, string> = {
   get mouse_move() { return tr("鼠标移动模式", "Mouse Move Mode"); },
   get mac_shortcut() { return tr("运行快捷指令", "Run Apple Shortcut"); },
   get repeat_single() { return tr("连发单击动作", "Repeat Tap Action"); },
+  get hold_single() { return tr("按住不放", "Hold Key Down"); },
 };
 
 export const COMPATIBILITY_COPY = {

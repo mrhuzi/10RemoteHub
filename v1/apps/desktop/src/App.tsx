@@ -89,6 +89,7 @@ import {
   evaluateOnboardingInitialStep,
   evaluateOnboardingReadiness,
   OnboardingModal,
+  isReceiverNeeded,
   type VerifiedKeySignal,
 } from "./components/OnboardingModal";
 import {
@@ -129,6 +130,7 @@ import {
   useI18n,
 } from "./i18n";
 import { localizeBackendMessage, localizeDeviceName, localizeHealthHint } from "./i18n/backend";
+import { initThemeFromSettings, type ThemePref, useTheme } from "./theme";
 import { releaseDelayMs } from "./learnPacing";
 import {
   actionText,
@@ -214,6 +216,7 @@ function getOverlayPositions(): [string, string][] {
 
 export default function App() {
   const { pref: languagePref, locale, tr, tf } = useI18n();
+  const { pref: themePref, theme, setThemePref } = useTheme();
   const [tab, setTab] = useState<NavTabId>("mapping");
   const [status, setStatus] = useState<SourceStatus | null>(null);
   const [redetecting, setRedetecting] = useState(false);
@@ -445,6 +448,7 @@ export default function App() {
     setLibrary(lib);
     const resolvedLocale = initLocaleFromSettings(lib.settings);
     void setUiLocale(resolvedLocale);
+    initThemeFromSettings(lib.settings);
 
     void getPhoneRemoteStatus().then(setPhoneOverview, () => undefined);
     if (lib.remotes.length === 0) {
@@ -561,6 +565,7 @@ export default function App() {
             setLibrary(lib);
             const resolvedLocale = initLocaleFromSettings(lib.settings);
             void setUiLocale(resolvedLocale);
+            initThemeFromSettings(lib.settings);
           })
           .catch(() => {
             // Keep existing state if background reload failed.
@@ -817,6 +822,27 @@ export default function App() {
       {
         ...library,
         settings: { ...(library.settings ?? {}), language: nextPref },
+      },
+      msg
+    );
+  };
+
+  const handleThemeChange = async (nextPref: ThemePref) => {
+    setThemePref(nextPref);
+    const msg =
+      nextPref === "auto"
+        ? tr("外观已设为跟随系统", "Appearance set to Follow System")
+        : nextPref === "dark"
+          ? tr("已切换为深色外观", "Switched to Dark appearance")
+          : tr("已切换为浅色外观", "Switched to Light appearance");
+    if (!library || configLoadError) {
+      tell(msg);
+      return;
+    }
+    await persistLibrary(
+      {
+        ...library,
+        settings: { ...(library.settings ?? {}), theme: nextPref },
       },
       msg
     );
@@ -1289,6 +1315,7 @@ export default function App() {
         setLibrary(updated);
         const resolvedLocale = initLocaleFromSettings(updated.settings);
         void setUiLocale(resolvedLocale);
+        initThemeFromSettings(updated.settings);
         if (updated.remotes.length > 0 && tab === "remotes") {
           setTab("mapping");
         }
@@ -1517,7 +1544,13 @@ export default function App() {
       step: remoteMic ? "native_audio_not_available" : "shortcut_sent",
       kase: remoteMic || !activeRemote?.voice_protocol ? "voice_private" : "",
       // A remote saved with dongle units is connected through the dongle (kind 4).
-      kind: conn ? remoteKindOf({ ...conn, id: conn.units?.length ? "ble:" : "" }) : null,
+      kind: conn
+        ? remoteKindOf({
+            ...conn,
+            id: conn.units?.length ? "ble:" : "",
+            voice_protocol: activeRemote?.voice_protocol,
+          })
+        : null,
       device: conn ? { transport: conn.transport, vendor: conn.vendor, product: conn.product } : null,
       diagnostics: diagnosticText({
         step: remoteMic ? "remote_mic" : "shortcut_sent",
@@ -1782,6 +1815,12 @@ export default function App() {
     () => detectedDevices.filter((d) => d.transport === "USB"),
     [detectedDevices]
   );
+
+  // The receiver takeover row only applies to 2.4G receiver remotes; Bluetooth-only setups hide it.
+  const showReceiverTakeover =
+    isWin &&
+    (isReceiverNeeded(receiverState, library?.remotes ?? []) ||
+      usbDetectedDevices.some((d) => d.needs_takeover));
 
   // Single source of truth for the selected Windows USB takeover device so the dropdown display,
   // Settings switch, and Onboarding button ALWAYS target the exact same concrete device instance!
@@ -3723,14 +3762,13 @@ export default function App() {
         {tab === "settings" && (
           <div className="rh-page-scroll">
             <SettingCard
-              title={tr("界面语言 / Language", "Language / 界面语言")}
+              title={tr("语言与外观", "Language & Appearance")}
               caption={tr(
-                "切换主界面、浮窗与系统托盘菜单的显示语言，修改后立即生效。",
-                "Switch the display language for the app, floating HUD, and system tray menu immediately."
+                "切换主界面、浮窗与系统托盘菜单的显示语言，以及浅色 / 深色外观，修改后立即生效。",
+                "Switch the display language for the app, floating HUD, and system tray menu, and the light / dark appearance, immediately."
               )}
             >
               <SettingRow
-                bordered={false}
                 title={tr("显示语言", "Display Language")}
                 description={
                   languagePref === "auto"
@@ -3756,13 +3794,39 @@ export default function App() {
                   />
                 }
               />
+              <SettingRow
+                title={tr("外观", "Appearance")}
+                description={
+                  themePref === "auto"
+                    ? tf("当前跟随系统（{mode}）。", "Following your system ({mode}).", {
+                        mode: theme === "dark" ? tr("深色", "Dark") : tr("浅色", "Light"),
+                      })
+                    : tr(
+                        "已手动固定深浅色，随时可切回跟随系统。",
+                        "Appearance is pinned manually — switch back to Follow System anytime."
+                      )
+                }
+                control={
+                  <SegmentedControl<ThemePref>
+                    compact
+                    ariaLabel={tr("外观", "Appearance")}
+                    value={themePref}
+                    options={[
+                      { value: "auto", label: tr("跟随系统", "System") },
+                      { value: "light", label: tr("浅色", "Light") },
+                      { value: "dark", label: tr("深色", "Dark") },
+                    ]}
+                    onChange={(v) => void handleThemeChange(v)}
+                  />
+                }
+              />
             </SettingCard>
 
-            {(isWin || btDongles.length > 0 || keyTopUp?.supported) && (
+            {(showReceiverTakeover || btDongles.length > 0 || keyTopUp?.supported) && (
               <SettingCard
-                title={isWin ? tr("接收器与连接模式", "Receiver & Connection") : tr("遥控器连接", "Remote Connections")}
+                title={showReceiverTakeover ? tr("接收器与连接模式", "Receiver & Connection") : tr("遥控器连接", "Remote Connections")}
                 caption={
-                  isWin
+                  showReceiverTakeover
                     ? tr(
                         "USB 接收器需要由 App 接管才能读到全部按键和麦克风。安装时插着会自动接管；后插入的在这里开启，卸载时自动还原。",
                         "USB receivers need app takeover to expose every button and the mic. Receivers plugged in during install are taken over automatically; toggle newly plugged ones here (auto-reverts on uninstall)."
@@ -3773,14 +3837,14 @@ export default function App() {
                       )
                 }
                 badge={
-                  isWin ? (
+                  showReceiverTakeover ? (
                     <StatusPill tone={receiverTakenOver ? "ok" : "accent"}>
                       {receiverTakenOver ? tr("已接管", "Taken Over") : tr("未接管", "Shared")}
                     </StatusPill>
                   ) : undefined
                 }
               >
-                {isWin && (
+                {showReceiverTakeover && (
                   <SettingRow
                     bordered={false}
                     title={SETTINGS_COPY.exclusiveTitle}
@@ -3846,7 +3910,7 @@ export default function App() {
 
                 {btDongles.length > 0 && effectiveBtDongle && (
                   <SettingRow
-                    bordered={isWin}
+                    bordered={showReceiverTakeover}
                     title={tr("外接蓝牙接收棒", "External USB Bluetooth Dongle")}
                     description={
                       (isWin

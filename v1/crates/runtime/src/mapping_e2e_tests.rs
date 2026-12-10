@@ -287,6 +287,7 @@ fn evidence(case: &Case, slot: GestureSlot, driver: &mut Drive<'_>) -> Vec<Strin
         }
         Action::MacShortcut { target } => vec![format!("mac:{target}")],
         Action::RepeatSingle => vec!["text:REPEAT:false".into(); 3],
+        Action::HoldSingle => vec![],
     }
 }
 

@@ -242,6 +242,7 @@ describe("i18n locale resolution and runtime switching", () => {
       { kind: "mouse_move" },
       { kind: "cheat_sheet" },
       { kind: "repeat_single" },
+      { kind: "hold_single" },
     ];
 
     for (const act of actions) {

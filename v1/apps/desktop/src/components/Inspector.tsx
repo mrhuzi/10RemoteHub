@@ -16,6 +16,7 @@ import {
   actionText,
   buildPalette,
   canRepeatSingleAction,
+  canHoldSingleAction,
   chipHint,
   chipId,
   defaultActionForChip,
@@ -1128,6 +1129,30 @@ export function Inspector({
                 { act: actionText(effBtn.action, commonMap, platform) }
               )
             )
+          ) : activeChip === "hold_single" && effBtn ? (
+            !canHoldSingleAction(effBtn.action) ? (
+              effBtn.action.kind === "none"
+                ? tr(
+                    "当前尚未设置「单击」动作；请先切回「单击」录一个按键，按住就会一直按着它。",
+                    'No "Single" press action is assigned yet. Record a key for Single press first so holding keeps it pressed.'
+                  )
+                : tf(
+                    "当前单击动作（{act}）不是按键。「按住不放」只对按键或组合键有效，请先把「单击」改成按键。",
+                    'The current Single action ({act}) is not a key. "Hold Key Down" only works with a key or shortcut; set Single press to a key first.',
+                    { act: actionText(effBtn.action, commonMap, platform) }
+                  )
+            ) : effBtn.double_action.kind !== "none" ? (
+              tr(
+                "这个键设了「双击」，按下时要先等着看是不是双击，所以「按住不放」不会生效；要用它请先清除双击。",
+                'This button has a Double Press action, so a press must wait to see if a second one follows and "Hold Key Down" cannot apply. Clear Double Press to use it.'
+              )
+            ) : (
+              tf(
+                "按下就按住「{act}」，松手才松开，和按住真键盘一样（比如视频网站按住 → 快进）；点一下仍是按一下。",
+                'Pressing holds "{act}" down until you let go, just like a real key (e.g. hold → to fast-forward a video); a quick tap is still one press.',
+                { act: actionText(effBtn.action, commonMap, platform) }
+              )
+            )
           ) : (
             chipHint(activeChip, platform)
           )}
@@ -1180,7 +1205,8 @@ export function Inspector({
             <span className="rh-spacer" />
             {savedAction.kind !== "none" &&
               savedAction.kind !== "voice" &&
-              savedAction.kind !== "repeat_single" && (
+              savedAction.kind !== "repeat_single" &&
+              savedAction.kind !== "hold_single" && (
                 <button
                   type="button"
                   className="rh-btn is-sm"

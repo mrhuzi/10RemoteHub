@@ -8,7 +8,7 @@ use remotehub_core::gestures::{
     DEFAULT_HOLD_TIMEOUT_MS, GestureEvent, HoldTracker, KeyGesture, REPEAT_INITIAL_DELAY_MS,
 };
 use remotehub_core::model::{
-    Action, AppLayer, HoldMode, MacroStep, MicSource, MouseAction, MouseMoveSpec, Profile,
+    Action, AppLayer, Button, HoldMode, MacroStep, MicSource, MouseAction, MouseMoveSpec, Profile,
     RawKeyPacket, Remote, RemoteLibrary, effective_button,
 };
 use remotehub_core::nine_key::PinyinDictionary;
@@ -72,6 +72,9 @@ pub enum UiNotification {
 pub const LOW_BATTERY_PERCENT: u8 = 20;
 
 const REPEAT_INTERVAL_MS: u64 = 80;
+/// 「按住不放」: a real keyboard starts auto-repeating a held key after about half a second.
+const HELD_KEY_REPEAT_DELAY_MS: u64 = 500;
+const HELD_KEY_REPEAT_INTERVAL_MS: u64 = 40;
 /// How long a receiver-opened USB voice stream waits for the voice key's HID press.
 const UNCLAIMED_USB_STREAM_MS: u64 = 1_500;
 
@@ -231,6 +234,25 @@ struct RepeatState {
     expires_at_ms: u64,
 }
 
+/// Auto-repeat for a key held down by 「按住不放」; it stops once `mod_holds` no longer owns it.
+#[derive(Debug, Clone)]
+struct HeldKeyRepeat {
+    owner_id: String,
+    keys: Vec<String>,
+    next_fire_ms: u64,
+}
+
+/// The keys 「按住不放」 keeps pressed: the tap shortcut, when no double-tap competes for the press.
+fn hold_single_keys(btn: &Button) -> Option<&Vec<String>> {
+    if !matches!(btn.long_action, Action::HoldSingle) || !btn.double_action.is_none() {
+        return None;
+    }
+    match &btn.action {
+        Action::Shortcut { keys } if !keys.is_empty() => Some(keys),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone)]
 struct PendingMacro {
     owner_id: String,
@@ -350,6 +372,7 @@ pub struct RuntimeEngine {
     mod_hold_release_on_up: BTreeSet<String>,
     mouse_holds: HoldTracker<MouseAction>,
     active_repeat: Option<RepeatState>,
+    held_key_repeat: Option<HeldKeyRepeat>,
     pending_macro: Option<PendingMacro>,
     voice: VoiceSession,
     voice_generation: u64,
@@ -466,6 +489,7 @@ impl RuntimeEngine {
             mod_hold_release_on_up: BTreeSet::new(),
             mouse_holds: HoldTracker::new(),
             active_repeat: None,
+            held_key_repeat: None,
             pending_macro: None,
             voice: VoiceSession::new(),
             voice_generation: 0,
@@ -1975,6 +1999,23 @@ impl RuntimeEngine {
             let _ = platform.mouse_button(btn, false);
         }
 
+        // 2a. 「按住不放」 keyboard-style auto-repeat; ends with the hold (key-up, cancel, 60s cap)
+        if self
+            .held_key_repeat
+            .as_ref()
+            .is_some_and(|r| !self.mod_holds.owned(&r.owner_id))
+        {
+            self.held_key_repeat = None;
+        }
+        if !self.learn_mode && !self.paused {
+            if let Some(r) = self.held_key_repeat.as_mut() {
+                if now_ms >= r.next_fire_ms {
+                    r.next_fire_ms = now_ms + HELD_KEY_REPEAT_INTERVAL_MS;
+                    let _ = platform.repeat_keys(&r.keys);
+                }
+            }
+        }
+
         // 2b. Repeatable held button auto-repeat (bounded by 60s safety ceiling)
         if !self.learn_mode && !self.paused {
             let expired = self
@@ -2057,6 +2098,7 @@ impl RuntimeEngine {
 
     fn release_all(&mut self, platform: &dyn PlatformBackend, notes: &mut Vec<UiNotification>) {
         self.active_repeat = None;
+        self.held_key_repeat = None;
         self.pending_macro = None;
         for (_, g) in self.gestures.drain() {
             let mut g = g;
@@ -2653,6 +2695,29 @@ impl RuntimeEngine {
             for ev in gevs {
                 self.dispatch_gesture_event(&eff_btn.id, ev, now_ms, platform, notes);
             }
+        } else if let Some(keys) = hold_single_keys(&eff_btn) {
+            // 「按住不放」: press on down, release on up (step 0b), like holding a real key.
+            if down && !self.mod_holds.owned(&eff_btn.id) {
+                let hold = Action::Hold {
+                    keys: keys.clone(),
+                    target: HoldMode::Hold,
+                };
+                self.execute_action(&eff_btn.id, &hold, now_ms, platform, notes);
+                if self.mod_holds.owned(&eff_btn.id) {
+                    let repeat: Vec<String> = keys
+                        .iter()
+                        .rev()
+                        .find(|k| !remotehub_core::model::MODIFIERS.contains(&k.as_str()))
+                        .cloned()
+                        .into_iter()
+                        .collect();
+                    self.held_key_repeat = (!repeat.is_empty()).then(|| HeldKeyRepeat {
+                        owner_id: eff_btn.id.clone(),
+                        keys: repeat,
+                        next_fire_ms: now_ms.saturating_add(HELD_KEY_REPEAT_DELAY_MS),
+                    });
+                }
+            }
         } else if !eff_btn.action.is_none() {
             if down {
                 self.execute_action(&eff_btn.id, &eff_btn.action, now_ms, platform, notes);
@@ -2835,7 +2900,7 @@ impl RuntimeEngine {
         notes: &mut Vec<UiNotification>,
     ) -> Result<(), String> {
         match action {
-            Action::None | Action::Voice | Action::RepeatSingle => Ok(()),
+            Action::None | Action::Voice | Action::RepeatSingle | Action::HoldSingle => Ok(()),
             Action::Shortcut { keys } => platform.tap_keys(keys),
             Action::Common { target } => {
                 if target == "app_switcher" {

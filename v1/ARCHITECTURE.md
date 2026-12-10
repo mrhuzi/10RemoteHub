@@ -10,7 +10,7 @@
 | `v1/crates/codec-msbc` | LGPL-2.1-or-later | 纯 Rust mSBC（16 kHz 宽带语音 SBC）解码器，FFmpeg `sbcdec.c` 移植，与 `ffmpeg -f sbc` 逐样本一致（用于 HID mSBC） |
 | `v1/crates/codec-adpcm` | MIT | 纯 Rust IMA-ADPCM 解码器与 8 kHz → 16 kHz 上采样（用于 ATV Voice） |
 | `v1/crates/core` | MIT | 零 OS 依赖共享核心：HID 描述符解析、`0416:0602` / `FIBER0D` / `ATV Voice` / HID mSBC 协议状态机与 BLE 语音协议按结构有序识别（`select_ble_voice_protocol`）、`InputSource` 健康度模型、手势/保持/九键/九宫格/动作链引擎、四角单应透视矫正、Schema v2 配置与 `0.3.x` 无损迁移、脱敏诊断 |
-| `v1/crates/runtime` | MIT | 桌面运行时：按键分发引擎（手势、应用层、连发、浮层、九键/九宫格/动作链）、语音会话、聊天框聚焦、`0416:0602` USB 会话、平台抽象 `Platform`，以及 CLI 与主程序之间的本地控制通道 |
+| `v1/crates/runtime` | MIT | 桌面运行时：按键分发引擎（手势、应用层、连发与按住不放、浮层、九键/九宫格/动作链）、语音会话、聊天框聚焦、`0416:0602` USB 会话、平台抽象 `Platform`，以及 CLI 与主程序之间的本地控制通道 |
 | `v1/crates/cli` | MIT | 单二进制 `10remotehub-cli`：直接读写配置，写入后通知正在运行的主程序重新载入 |
 | `v1/crates/ffi-mobile` | MIT | 面向 Android（Kotlin/JNI）与 iOS（Swift）的移动端桥接层：封好 `0416:0602` OTG、`FIBER0D`、`ATV Voice`、`HID mSBC`、通用 BLE HID、WAV 打包、九键词库与配置迁移 |
 | `v1/crates/ble-hci-direct` | MIT | 基于 `nusb` 的外接蓝牙棒直连栈（含 `0BDA:*` 固件搬运与注册、BLE Central、SMP、GATT） |

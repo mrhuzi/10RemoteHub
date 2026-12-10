@@ -100,6 +100,7 @@ export const KIND_TITLES: Record<string, string> = {
   get mouse() { return tr("鼠标按键", "Mouse Button"); },
   get mouse_move() { return tr("鼠标移动模式", "Mouse Move Mode"); },
   get repeat_single() { return tr("连发单击动作", "Repeat Tap Action"); },
+  get hold_single() { return tr("按住不放", "Hold Key Down"); },
 };
 
 /** Common operations safe to fire over and over; mirrors `REPEATABLE_COMMON` in runtime/engine.rs. */
@@ -127,6 +128,11 @@ export function canRepeatSingleAction(action: ActionData | undefined): boolean {
   if (!action || action.kind === "none") return false;
   if (action.kind === "common") return REPEATABLE_COMMON.has(action.target ?? "");
   return ["shortcut", "text", "ui_element", "app_menu", "mac_shortcut"].includes(action.kind);
+}
+
+/** 「按住不放」 presses the Tap action itself, so it needs Tap to be a key or shortcut. */
+export function canHoldSingleAction(action: ActionData | undefined): boolean {
+  return action?.kind === "shortcut" && (action.keys?.length ?? 0) > 0;
 }
 
 export interface PaletteGroup {
@@ -329,8 +335,11 @@ export function buildPalette(
 
   if (gesture === "long") {
     groups.push({
-      group: tr("长按连发", "Hold Repeat"),
-      items: [{ id: "repeat_single", title: tr("连发单击动作", "Repeat Tap Action") }],
+      group: tr("按住时", "While Held"),
+      items: [
+        { id: "repeat_single", title: tr("连发单击动作", "Repeat Tap Action") },
+        { id: "hold_single", title: tr("按住不放", "Hold Key Down") },
+      ],
     });
   }
 
@@ -558,6 +567,8 @@ export function actionText(
     }
     case "repeat_single":
       return tr("连发单击动作", "Repeat Tap Action");
+    case "hold_single":
+      return tr("按住不放", "Hold Key Down");
     default:
       return kindTitle(action.kind, platform);
   }
@@ -697,6 +708,10 @@ const KIND_HINTS: Record<string, [string, string]> = {
   repeat_single: [
     "按住不放时每隔 80ms 连续触发当前「单击」动作（如连续删除、快速翻页），松手即停；可与「双击」同时开启。",
     "Repeats the Tap action every 80 ms while held (great for scrolling or deleting), stopping on release. Compatible with Double-Tap.",
+  ],
+  hold_single: [
+    "按下就按住「单击」设的按键，松手才松开，和按住真键盘一样（比如视频网站按住 → 快进）。「单击」要是按键或组合键，并且不能同时设双击。",
+    "Keeps the Tap key pressed until you let go, just like holding a real key (e.g. hold → to fast-forward a video). Tap must be a key or shortcut, and Double-Tap must be empty.",
   ],
 };
 

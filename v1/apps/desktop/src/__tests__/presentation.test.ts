@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   buildPalette,
+  canHoldSingleAction,
   canRepeatSingleAction,
   importWarnings,
   platformUnsupported,
@@ -70,6 +71,15 @@ describe("long-press repeat", () => {
     expect(canRepeatSingleAction({ kind: "common", target: "lock_screen" })).toBe(false);
     expect(canRepeatSingleAction({ kind: "common", target: "screenshot" })).toBe(false);
     expect(canRepeatSingleAction({ kind: "shortcut", keys: ["a"] })).toBe(true);
+  });
+
+  it("offers hold-key-down only for long press and only on a key", () => {
+    const longIds = buildPalette(commons, "darwin", "long").flatMap((g) => g.items.map((i) => i.id));
+    expect(longIds).toContain("hold_single");
+    expect(ids("darwin")).not.toContain("hold_single");
+    expect(canHoldSingleAction({ kind: "shortcut", keys: ["right"] })).toBe(true);
+    expect(canHoldSingleAction({ kind: "shortcut", keys: [] })).toBe(false);
+    expect(canHoldSingleAction({ kind: "common", target: "page_down" })).toBe(false);
   });
 });
 

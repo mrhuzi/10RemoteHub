@@ -12,8 +12,8 @@ android {
         applicationId = "org.remotehub.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 104
-        versionName = "1.0.0-rc.2"
+        versionCode = 105
+        versionName = "1.0.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

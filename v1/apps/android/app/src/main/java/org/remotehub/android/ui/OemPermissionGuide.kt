@@ -408,7 +408,7 @@ fun OemPermissionGuideSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = Color.White,
+        containerColor = rh(0xFFFFFFFF, 0xFF1C1C1E),
     ) {
         Column(
             modifier = Modifier
@@ -427,11 +427,11 @@ fun OemPermissionGuideSheet(
                     text = "权限排查与各机型指南",
                     fontSize = 18.sp,
                     fontWeight = FontWeight.Bold,
-                    color = Color(0xFF111827),
+                    color = rh(0xFF111827, 0xFFF2F2F7),
                 )
                 Surface(
                     shape = RoundedCornerShape(10.dp),
-                    color = Color(0xFFEBF4FF),
+                    color = rh(0xFFEBF4FF, 0xFF12304F),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
@@ -444,7 +444,7 @@ fun OemPermissionGuideSheet(
                 }
             }
 
-            HorizontalDivider(color = Color(0xFFE5E7EB), thickness = 0.75.dp)
+            HorizontalDivider(color = rh(0xFFE5E7EB, 0xFF3A3A3C), thickness = 0.75.dp)
 
             // Scrollable Accordion Content
             Column(
@@ -459,15 +459,15 @@ fun OemPermissionGuideSheet(
                     text = "遇到问题？点一下按症状排查（再点收起）",
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = Color(0xFF5B606A),
+                    color = rh(0xFF5B606A, 0xFFAEAEB2),
                 )
 
                 OemPermissionCatalog.symptoms.forEach { item ->
                     val open = expandedSymptomId == item.id
                     Surface(
                         shape = RoundedCornerShape(12.dp),
-                        color = if (open) Color(0xFFF8FAFC) else Color.White,
-                        border = BorderStroke(1.dp, if (open) Color(0xFFBFDBFE) else Color(0xFFE5E7EB)),
+                        color = if (open) rh(0xFFF8FAFC, 0xFF242426) else rh(0xFFFFFFFF, 0xFF1C1C1E),
+                        border = BorderStroke(1.dp, if (open) rh(0xFFBFDBFE, 0xFF1F5A99) else rh(0xFFE5E7EB, 0xFF3A3A3C)),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Column(modifier = Modifier.fillMaxWidth()) {
@@ -483,7 +483,7 @@ fun OemPermissionGuideSheet(
                                     text = item.symptom,
                                     fontSize = 13.5.sp,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = Color(0xFF111827),
+                                    color = rh(0xFF111827, 0xFFF2F2F7),
                                     modifier = Modifier.weight(1f).padding(end = 8.dp),
                                 )
                                 Text(
@@ -505,18 +505,18 @@ fun OemPermissionGuideSheet(
                                         .padding(bottom = 12.dp),
                                     verticalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    HorizontalDivider(color = Color(0xFFE5E7EB), thickness = 0.75.dp)
+                                    HorizontalDivider(color = rh(0xFFE5E7EB, 0xFF3A3A3C), thickness = 0.75.dp)
                                     Text(
                                         text = "原因：${item.likelyCause}",
                                         fontSize = 12.sp,
-                                        color = Color(0xFFB45309),
+                                        color = rh(0xFFB45309, 0xFFFF9F0A),
                                         fontWeight = FontWeight.Medium,
                                     )
                                     Text(
                                         text = item.fixSteps,
                                         fontSize = 12.5.sp,
                                         lineHeight = 18.sp,
-                                        color = Color(0xFF1F2937),
+                                        color = rh(0xFF1F2937, 0xFFE5E5EA),
                                     )
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
@@ -534,10 +534,10 @@ fun OemPermissionGuideSheet(
                                             OutlinedButton(
                                                 onClick = { dispatchJump(item.secondaryAction, detected) },
                                                 shape = RoundedCornerShape(10.dp),
-                                                border = BorderStroke(1.dp, Color(0xFFD1D5DB)),
+                                                border = BorderStroke(1.dp, rh(0xFFD1D5DB, 0xFF48484A)),
                                                 modifier = Modifier.weight(1f).height(38.dp),
                                             ) {
-                                                Text(item.secondaryActionLabel, fontSize = 12.sp, color = Color(0xFF374151), maxLines = 1)
+                                                Text(item.secondaryActionLabel, fontSize = 12.sp, color = rh(0xFF374151, 0xFFD1D1D6), maxLines = 1)
                                             }
                                         }
                                     }
@@ -551,7 +551,7 @@ fun OemPermissionGuideSheet(
                     text = "各品牌手机 / 平板开启路径（点一下展开，再点收起）",
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = Color(0xFF5B606A),
+                    color = rh(0xFF5B606A, 0xFFAEAEB2),
                     modifier = Modifier.padding(top = 8.dp),
                 )
 
@@ -564,8 +564,8 @@ fun OemPermissionGuideSheet(
                     val isCurrent = brand == detected
                     Surface(
                         shape = RoundedCornerShape(12.dp),
-                        color = if (open) Color(0xFFF8FAFC) else Color.White,
-                        border = BorderStroke(1.dp, if (open) Color(0xFF93C5FD) else Color(0xFFE5E7EB)),
+                        color = if (open) rh(0xFFF8FAFC, 0xFF242426) else rh(0xFFFFFFFF, 0xFF1C1C1E),
+                        border = BorderStroke(1.dp, if (open) rh(0xFF93C5FD, 0xFF4AA3FF) else rh(0xFFE5E7EB, 0xFF3A3A3C)),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Column(modifier = Modifier.fillMaxWidth()) {
@@ -586,13 +586,13 @@ fun OemPermissionGuideSheet(
                                         text = "${brand.displayName}（${brand.systemName}）",
                                         fontSize = 13.5.sp,
                                         fontWeight = FontWeight.SemiBold,
-                                        color = Color(0xFF111827),
+                                        color = rh(0xFF111827, 0xFFF2F2F7),
                                     )
                                     if (isCurrent) {
                                         Box(
                                             modifier = Modifier
                                                 .clip(RoundedCornerShape(99.dp))
-                                                .background(Color(0xFFEBF4FF))
+                                                .background(rh(0xFFEBF4FF, 0xFF12304F))
                                                 .padding(horizontal = 7.dp, vertical = 2.dp),
                                         ) {
                                             Text("本机", fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF0A84FF))
@@ -619,7 +619,7 @@ fun OemPermissionGuideSheet(
                                         .padding(bottom = 12.dp),
                                     verticalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
-                                    HorizontalDivider(color = Color(0xFFE5E7EB), thickness = 0.75.dp)
+                                    HorizontalDivider(color = rh(0xFFE5E7EB, 0xFF3A3A3C), thickness = 0.75.dp)
                                     OemPermissionCatalog.stepsFor(brand).forEach { step ->
                                         val done: Boolean? = if (isCurrent) when (step.actionKind) {
                                             OemJumpKind.ACCESSIBILITY -> accessibilityEnabled
@@ -639,7 +639,7 @@ fun OemPermissionGuideSheet(
                                                     text = step.title,
                                                     fontSize = 13.sp,
                                                     fontWeight = FontWeight.SemiBold,
-                                                    color = Color(0xFF111827),
+                                                    color = rh(0xFF111827, 0xFFF2F2F7),
                                                     modifier = Modifier.weight(1f).padding(end = 6.dp),
                                                 )
                                                 if (done != null) {
@@ -647,7 +647,7 @@ fun OemPermissionGuideSheet(
                                                         text = if (done) "已开启" else "待开启",
                                                         fontSize = 11.sp,
                                                         fontWeight = FontWeight.SemiBold,
-                                                        color = if (done) Color(0xFF15803D) else Color(0xFFB45309),
+                                                        color = if (done) rh(0xFF15803D, 0xFF32D74B) else rh(0xFFB45309, 0xFFFF9F0A),
                                                     )
                                                 }
                                             }
@@ -655,7 +655,7 @@ fun OemPermissionGuideSheet(
                                                 text = step.path,
                                                 fontSize = 12.sp,
                                                 lineHeight = 17.5.sp,
-                                                color = Color(0xFF4B5563),
+                                                color = rh(0xFF4B5563, 0xFFC7C7CC),
                                             )
                                             OutlinedButton(
                                                 onClick = { dispatchJump(step.actionKind, brand) },
@@ -674,18 +674,21 @@ fun OemPermissionGuideSheet(
                 }
             }
 
-            HorizontalDivider(color = Color(0xFFE5E7EB), thickness = 0.75.dp)
+            HorizontalDivider(color = rh(0xFFE5E7EB, 0xFF3A3A3C), thickness = 0.75.dp)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(Color.White)
+                    .background(rh(0xFFFFFFFF, 0xFF1C1C1E))
                     .navigationBarsPadding()
                     .padding(horizontal = 20.dp, vertical = 12.dp),
             ) {
                 Button(
                     onClick = onDismiss,
                     shape = RoundedCornerShape(12.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF111827)),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = rh(0xFF111827, 0xFFF2F2F7),
+                        contentColor = rh(0xFFFFFFFF, 0xFF111827),
+                    ),
                     modifier = Modifier.fillMaxWidth().height(46.dp),
                 ) {
                     Text("我知道了", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)

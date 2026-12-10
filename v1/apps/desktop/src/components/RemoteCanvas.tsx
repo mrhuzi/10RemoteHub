@@ -8,6 +8,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import builtInRemoteIllustration from "../assets/remote-tv.png";
 import { computeCanvasLayout, estimateTextWidth, LABEL_H, LABEL_ROW_H } from "../canvasLayout";
 import { useI18n } from "../i18n";
+import { useTheme } from "../theme";
 import {
   buttonHasAnyAction,
   calloutDetails,
@@ -81,6 +82,11 @@ export function RemoteCanvas({
   const [dragEnd, setDragEnd] = useState<[number, number] | null>(null);
 
   const photoSrc = useMemo(() => resolveProfilePhotoSrc(profile), [profile]);
+  // Leader lines run over the stage background, so their idle grey and pressed green follow the theme.
+  const { isDark } = useTheme();
+  const pressedInk = isDark ? "#30D158" : "#1E7E34";
+  const idleLine = isDark ? "rgba(174, 174, 178, 0.36)" : "rgba(98, 98, 104, 0.30)";
+  const idleDot = isDark ? "rgba(174, 174, 178, 0.6)" : "rgba(98, 98, 104, 0.55)";
 
   useEffect(() => {
     const el = stageRef.current;
@@ -284,12 +290,12 @@ export function RemoteCanvas({
           const strong = item.id === selectedId || item.id === hoveredId;
           const assigned = isHighlighted(meta.button);
           const stroke = pressed
-            ? "#1E7E34"
+            ? pressedInk
             : strong
               ? "#0A84FF"
               : assigned
                 ? "rgba(10, 132, 255, 0.42)"
-                : "rgba(98, 98, 104, 0.30)";
+                : idleLine;
           const strokeWidth = pressed ? 2.2 : strong ? 1.85 : 1;
           const pts = item.points.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
 
@@ -436,12 +442,12 @@ export function RemoteCanvas({
               r={pressed || strong ? 3.1 : 2.1}
               fill={
                 pressed
-                  ? "#1E7E34"
+                  ? pressedInk
                   : strong
                     ? "#0A84FF"
                     : assigned
                       ? "rgba(10, 132, 255, 0.72)"
-                      : "rgba(98, 98, 104, 0.55)"
+                      : idleDot
               }
             />
           );

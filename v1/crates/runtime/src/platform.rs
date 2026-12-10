@@ -410,6 +410,10 @@ pub trait PlatformBackend: Send + Sync {
     // -- Input injection -----------------------------------------------------
     fn send_keys(&self, keys: &[String], down: bool) -> Result<(), String>;
     fn tap_keys(&self, keys: &[String]) -> Result<(), String>;
+    /// One auto-repeat key-down for keys already held, as a real keyboard sends while held.
+    fn repeat_keys(&self, keys: &[String]) -> Result<(), String> {
+        self.send_keys(keys, true)
+    }
     fn send_media(&self, op: &str) -> Result<(), String>;
     fn scroll(&self, up: bool) -> Result<(), String>;
     fn mouse_button(&self, button: MouseAction, down: bool) -> Result<(), String>;

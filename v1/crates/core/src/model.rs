@@ -473,6 +473,7 @@ impl GridCell {
                 | Action::Hold { .. }
                 | Action::Voice
                 | Action::RepeatSingle
+                | Action::HoldSingle
         ) {
             return Err(ModelError::Validation("九宫格格位不支持此动作类型".to_string()));
         }
@@ -510,6 +511,7 @@ impl MacroStep {
                 | Action::Voice
                 | Action::CycleProfile
                 | Action::RepeatSingle
+                | Action::HoldSingle
         ) {
             return Err(ModelError::Validation("动作链步骤不支持此动作类型".to_string()));
         }
@@ -592,6 +594,9 @@ pub enum Action {
     },
     /// Long-press mode that continuously repeats this button's single-tap action while held.
     RepeatSingle,
+    /// Long-press mode that keeps this button's single-tap shortcut pressed until release,
+    /// like holding a real key (e.g. hold → to fast-forward a video).
+    HoldSingle,
 }
 
 impl Action {
@@ -619,6 +624,7 @@ impl Action {
             Self::MouseMove { .. } => "mouse_move",
             Self::MacShortcut { .. } => "mac_shortcut",
             Self::RepeatSingle => "repeat_single",
+            Self::HoldSingle => "hold_single",
         }
     }
 
@@ -635,7 +641,8 @@ impl Action {
             | Self::Voice
             | Self::CheatSheet
             | Self::CycleProfile
-            | Self::RepeatSingle => Ok(()),
+            | Self::RepeatSingle
+            | Self::HoldSingle => Ok(()),
             Self::Shortcut { keys } => validate_keys(keys, false, platform),
             Self::Common { target } => {
                 if !is_valid_common_target(target) {
@@ -822,7 +829,8 @@ impl Serialize for Action {
             | Self::Voice
             | Self::CheatSheet
             | Self::CycleProfile
-            | Self::RepeatSingle => {}
+            | Self::RepeatSingle
+            | Self::HoldSingle => {}
             Self::Shortcut { keys } => {
                 map.insert("keys".into(), serde_json::to_value(keys).unwrap());
             }
@@ -1060,6 +1068,16 @@ impl<'de> Deserialize<'de> for Action {
                     return Err(err("连发单击动作包含多余字段"));
                 }
                 Ok(Self::RepeatSingle)
+            }
+            "hold_single" => {
+                if !raw.keys.is_empty()
+                    || !raw.target.is_empty()
+                    || !raw.application.is_empty()
+                    || !raw.text.is_empty()
+                {
+                    return Err(err("按住不放动作包含多余字段"));
+                }
+                Ok(Self::HoldSingle)
             }
             _ => Err(err("未知动作类型")),
         }
@@ -1811,6 +1829,11 @@ impl Profile {
                     "「连发单击动作」只能用于长按手势".to_string(),
                 ));
             }
+            if matches!(b.action, Action::HoldSingle)
+                || matches!(b.double_action, Action::HoldSingle)
+            {
+                return Err(ModelError::Validation("「按住不放」只能用于长按手势".to_string()));
+            }
             if matches!(b.double_action, Action::Voice) || matches!(b.long_action, Action::Voice) {
                 return Err(ModelError::Validation("双击和长按不支持语音动作".to_string()));
             }
@@ -1868,6 +1891,11 @@ impl Profile {
                     if matches!(action, Action::RepeatSingle) && *slot != GestureSlot::Long {
                         return Err(ModelError::Validation(
                             "「连发单击动作」只能用于长按手势".to_string(),
+                        ));
+                    }
+                    if matches!(action, Action::HoldSingle) && *slot != GestureSlot::Long {
+                        return Err(ModelError::Validation(
+                            "「按住不放」只能用于长按手势".to_string(),
                         ));
                     }
                     if matches!(action, Action::Voice) && *slot != GestureSlot::Single {

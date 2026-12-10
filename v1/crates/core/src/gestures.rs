@@ -55,7 +55,8 @@ impl KeyGesture {
 
     pub fn needed(double_action: &Action, long_action: &Action) -> bool {
         !double_action.is_none()
-            || (!long_action.is_none() && !matches!(long_action, Action::RepeatSingle))
+            || (!long_action.is_none()
+                && !matches!(long_action, Action::RepeatSingle | Action::HoldSingle))
     }
 
     pub fn is_holding(&self) -> bool {

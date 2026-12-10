@@ -34,6 +34,19 @@ export interface OnboardingReadiness {
 }
 
 /**
+ * The Windows receiver takeover step only applies to 2.4G receiver remotes (type 1): when a
+ * receiver is plugged in / already taken over, or a remote with a USB connection was added.
+ * Bluetooth-only setups (system Bluetooth or dongle-direct) never see or count it.
+ */
+export function isReceiverNeeded(
+  receiver: UsbReceiverState | null | undefined,
+  remotes: RemoteData[]
+): boolean {
+  if (receiver?.present || receiver?.taken_over) return true;
+  return remotes.some((r) => r.connections?.some((c) => c.transport === "USB"));
+}
+
+/**
  * Single source of truth for onboarding & setup readiness shared by startup auto-check,
  * OnboardingModal step completion/persistence, and the persistent sidebar reminder (R5-22).
  */
@@ -60,7 +73,7 @@ export function evaluateOnboardingReadiness(params: {
   const hasRemotes = remotes.length > 0;
   const exclusiveOk = receiver ? receiver.taken_over : Boolean(status?.exclusive_keys);
   // No USB receiver plugged in (e.g. Bluetooth remotes only): the takeover step does not apply.
-  const receiverNeeded = receiver ? receiver.present || receiver.taken_over : true;
+  const receiverNeeded = isReceiverNeeded(receiver, remotes);
   const needsRemoteMic = activeRemote?.voice.mic_source === "remote";
   const remoteHasVoiceProto = Boolean(activeRemote?.voice_protocol);
   const voiceChannelReady = !remoteHasVoiceProto || status?.voice.state === "ready";
@@ -226,7 +239,7 @@ export function OnboardingModal({
   const micOk = Boolean(permissions?.virtual_mic_installed);
   const hasRemotes = remotes.length > 0;
   const exclusiveOk = receiver ? receiver.taken_over : Boolean(status?.exclusive_keys);
-  const receiverNeeded = receiver ? receiver.present || receiver.taken_over : true;
+  const receiverNeeded = isReceiverNeeded(receiver, remotes);
   const needsRemoteMic = activeRemote?.voice.mic_source === "remote";
   const remoteHasVoiceProto = Boolean(activeRemote?.voice_protocol);
   const voiceChannelReady = !remoteHasVoiceProto || status?.voice.state === "ready";
@@ -463,71 +476,68 @@ export function OnboardingModal({
 
           {current.id === "win_setup" && (
             <div className="rh-card-body">
-              <div className="rh-guide-heading">{tr("第 2 步：接管接收器，确认虚拟麦克风", "Step 2: Receiver Takeover & Virtual Mic")}</div>
+              <div className="rh-guide-heading">
+                {receiverNeeded
+                  ? tr("第 2 步：接管接收器，确认虚拟麦克风", "Step 2: Receiver Takeover & Virtual Mic")
+                  : tr("第 2 步：确认虚拟麦克风", "Step 2: Virtual Mic")}
+              </div>
               <p className="rh-card-caption">{ONBOARDING_COPY.winSetupIntro}</p>
 
               <div className="rh-guide-list">
-                <div className={`rh-guide-item ${exclusiveOk ? "is-ok" : ""}`}>
-                  <div className="rh-guide-item-head">
-                    <div className="rh-guide-item-title">
-                      <span className={`rh-check-badge ${exclusiveOk ? "is-ok" : ""}`}>
-                        {exclusiveOk ? "✓" : "1"}
-                      </span>
-                      <span>{tr("接管接收器", "USB Receiver Takeover")}</span>
-                      {receiverNeeded ? (
+                {receiverNeeded && (
+                  <div className={`rh-guide-item ${exclusiveOk ? "is-ok" : ""}`}>
+                    <div className="rh-guide-item-head">
+                      <div className="rh-guide-item-title">
+                        <span className={`rh-check-badge ${exclusiveOk ? "is-ok" : ""}`}>
+                          {exclusiveOk ? "✓" : "1"}
+                        </span>
+                        <span>{tr("接管接收器", "USB Receiver Takeover")}</span>
                         <span className="rh-tag-required">{tr("必需", "Required")}</span>
-                      ) : (
-                        <span className="rh-tag-optional">{tr("未插接收器", "No Receiver")}</span>
-                      )}
-                    </div>
-                    <div className="rh-guide-item-actions">
-                      {usbDevices.length > 1 && onSelectUsbDevice && (
-                        <select
-                          className="rh-select is-sm"
-                          aria-label={tr("选择要接管的接收器", "Select USB receiver to take over")}
-                          value={selectedUsbDeviceId}
-                          onChange={(e) => onSelectUsbDevice(e.target.value)}
-                        >
-                          {usbDevices.map((d) => (
-                            <option key={d.id} value={d.id}>
-                              {localizeDeviceName(d.name)}
-                            </option>
-                          ))}
-                        </select>
-                      )}
-                      <StatusPill tone={exclusiveOk ? "ok" : "accent"}>
-                        {exclusiveOk ? tr("已接管", "Taken Over") : tr("未接管", "Not Taken Over")}
-                      </StatusPill>
-                      {!exclusiveOk && receiverNeeded && (
-                        <button
-                          type="button"
-                          className="rh-btn is-sm is-primary"
-                          disabled={exclusiveBusy}
-                          onClick={() => void onEnableExclusive()}
-                        >
-                          {exclusiveBusy ? tr("正在接管…", "Taking Over…") : tr("开启接管", "Take Over")}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                  <div className="rh-card-caption">
-                    {receiverNeeded
-                      ? tr(
-                          "App 接管接收器后才能读到全部按键和遥控器麦克风，按键也不会再同时触发原来的系统功能（比如调音量）。安装时插着接收器会自动接管；没插的话点右侧，确认一次管理员授权即可。卸载时自动还原。",
-                          "Takeover lets the app read all keys and remote mic audio without triggering default OS actions (like volume). Click Take Over and approve the admin prompt once; automatically restored on uninstall."
-                        )
-                      : tr(
-                          "没有检测到 USB 接收器；只用蓝牙遥控器时不需要这一步，插上接收器后会自动出现。",
-                          "No USB receiver detected — skip this step if you only use Bluetooth remotes."
+                      </div>
+                      <div className="rh-guide-item-actions">
+                        {usbDevices.length > 1 && onSelectUsbDevice && (
+                          <select
+                            className="rh-select is-sm"
+                            aria-label={tr("选择要接管的接收器", "Select USB receiver to take over")}
+                            value={selectedUsbDeviceId}
+                            onChange={(e) => onSelectUsbDevice(e.target.value)}
+                          >
+                            {usbDevices.map((d) => (
+                              <option key={d.id} value={d.id}>
+                                {localizeDeviceName(d.name)}
+                              </option>
+                            ))}
+                          </select>
                         )}
+                        <StatusPill tone={exclusiveOk ? "ok" : "accent"}>
+                          {exclusiveOk ? tr("已接管", "Taken Over") : tr("未接管", "Not Taken Over")}
+                        </StatusPill>
+                        {!exclusiveOk && (
+                          <button
+                            type="button"
+                            className="rh-btn is-sm is-primary"
+                            disabled={exclusiveBusy}
+                            onClick={() => void onEnableExclusive()}
+                          >
+                            {exclusiveBusy ? tr("正在接管…", "Taking Over…") : tr("开启接管", "Take Over")}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <div className="rh-card-caption">
+                      {tr(
+                        "App 接管接收器后才能读到全部按键和遥控器麦克风，按键也不会再同时触发原来的系统功能（比如调音量）。安装时插着接收器会自动接管；没插的话点右侧，确认一次管理员授权即可。卸载时自动还原。",
+                        "Takeover lets the app read all keys and remote mic audio without triggering default OS actions (like volume). Click Take Over and approve the admin prompt once; automatically restored on uninstall."
+                      )}
+                    </div>
                   </div>
-                </div>
+                )}
 
                 <div className={`rh-guide-item ${micOk ? "is-ok" : ""}`}>
                   <div className="rh-guide-item-head">
                     <div className="rh-guide-item-title">
                       <span className={`rh-check-badge ${micOk ? "is-ok" : ""}`}>
-                        {micOk ? "✓" : "2"}
+                        {micOk ? "✓" : receiverNeeded ? "2" : "1"}
                       </span>
                       <span>{tr("虚拟麦克风（VB-CABLE）", "Virtual Microphone (VB-CABLE)")}</span>
                       <span className="rh-tag-optional">{tr("已内置 · 捐赠软件", "Bundled · Donationware")}</span>
@@ -573,7 +583,7 @@ export function OnboardingModal({
                     <div className="rh-guide-item-head">
                       <div className="rh-guide-item-title">
                         <span className={`rh-check-badge ${voiceChannelReady ? "is-ok" : ""}`}>
-                          {voiceChannelReady ? "✓" : "3"}
+                          {voiceChannelReady ? "✓" : receiverNeeded ? "3" : "2"}
                         </span>
                         <span>{tr("遥控器麦克风通道", "Remote Microphone Channel")}</span>
                       </div>

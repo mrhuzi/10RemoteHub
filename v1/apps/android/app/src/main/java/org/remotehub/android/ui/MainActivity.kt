@@ -27,6 +27,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -65,12 +66,15 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -121,27 +125,29 @@ import org.remotehub.android.service.RemoteAccessibilityService
 import java.io.File
 import java.util.UUID
 import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * Semantic design tokens aligned with 10RemoteHub brand & WCAG AA contrast (>= 4.5:1).
  */
 private object RhTokens {
-    val Canvas = Color(0xFFFFFFFF)
-    val GroupedBg = Color(0xFFF5F6F8)
-    val SubtleFill = Color(0xFFF3F4F6)
-    val Divider = Color(0xFFE5E7EB)
-    val InkPrimary = Color(0xFF111827)
-    val InkSecondary = Color(0xFF5B606A)
+    val Canvas get() = rh(0xFFFFFFFF, 0xFF1C1C1E)
+    val GroupedBg get() = rh(0xFFF5F6F8, 0xFF000000)
+    val SubtleFill get() = rh(0xFFF3F4F6, 0xFF2C2C2E)
+    val Divider get() = rh(0xFFE5E7EB, 0xFF3A3A3C)
+    val InkPrimary get() = rh(0xFF111827, 0xFFF2F2F7)
+    val InkSecondary get() = rh(0xFF5B606A, 0xFFAEAEB2)
     val Accent = Color(0xFF0A84FF)
-    val AccentSoft = Color(0xFFEBF4FF)
-    val Good = Color(0xFF15803D)
-    val GoodSoft = Color(0xFFECFDF3)
-    val Warn = Color(0xFFB45309)
-    val WarnSoft = Color(0xFFFFF7ED)
-    val Danger = Color(0xFFDC2626)
+    val AccentSoft get() = rh(0xFFEBF4FF, 0xFF12304F)
+    val Good get() = rh(0xFF15803D, 0xFF32D74B)
+    val GoodSoft get() = rh(0xFFECFDF3, 0xFF12301B)
+    val Warn get() = rh(0xFFB45309, 0xFFFF9F0A)
+    val WarnSoft get() = rh(0xFFFFF7ED, 0xFF3A2A12)
+    val Danger get() = rh(0xFFDC2626, 0xFFFF453A)
 }
 
-private val RemoteHubColorScheme = lightColorScheme(
+private fun remoteHubColorScheme() = (if (RhTheme.dark) darkColorScheme() else lightColorScheme()).copy(
     primary = RhTokens.Accent,
     onPrimary = Color.White,
     primaryContainer = RhTokens.AccentSoft,
@@ -222,23 +228,32 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-    override fun onCreate(savedInstanceState: Bundle?) {
+    /** Status and navigation bar icons follow the app's own light / dark choice. */
+    private fun applySystemBars(dark: Boolean) {
+        val clear = android.graphics.Color.TRANSPARENT
         enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.light(
-                android.graphics.Color.TRANSPARENT,
-                android.graphics.Color.TRANSPARENT,
-            ),
-            navigationBarStyle = SystemBarStyle.light(
-                android.graphics.Color.WHITE,
-                android.graphics.Color.WHITE,
-            ),
+            statusBarStyle = if (dark) SystemBarStyle.dark(clear) else SystemBarStyle.light(clear, clear),
+            navigationBarStyle = if (dark) {
+                SystemBarStyle.dark(android.graphics.Color.BLACK)
+            } else {
+                SystemBarStyle.light(android.graphics.Color.WHITE, android.graphics.Color.WHITE)
+            },
         )
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        RhTheme.load(applicationContext)
+        applySystemBars(RhTheme.dark)
         super.onCreate(savedInstanceState)
         session = RemoteSessionRuntime.get(applicationContext)
         requestBluetoothPermissionsIfNeeded()
 
         setContent {
-            MaterialTheme(colorScheme = RemoteHubColorScheme) {
+            val systemDark = isSystemInDarkTheme()
+            SideEffect { RhTheme.systemDark = systemDark }
+            val dark = RhTheme.dark
+            LaunchedEffect(dark) { applySystemBars(dark) }
+            MaterialTheme(colorScheme = remoteHubColorScheme()) {
                 val state by session.uiState.collectAsState()
                 val pickedFile by pickedFileFlow.collectAsState()
                 UpdatePromptHost()
@@ -1312,6 +1327,7 @@ private fun WizardStepProbeKey(
             shape = RoundedCornerShape(14.dp),
             colors = ButtonDefaults.buttonColors(
                 containerColor = if (verified) RhTokens.Accent else RhTokens.InkPrimary,
+                contentColor = if (verified) Color.White else RhTokens.Canvas,
             ),
             modifier = Modifier.fillMaxWidth().height(52.dp),
         ) {
@@ -1937,14 +1953,14 @@ private fun LayerPill(
                 text = label,
                 fontSize = 12.sp,
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                color = if (selected) Color.White else RhTokens.InkPrimary,
+                color = if (selected) RhTokens.Canvas else RhTokens.InkPrimary,
                 maxLines = 1,
             )
             if (onRemove != null) {
                 Text(
                     text = "×",
                     fontSize = 13.sp,
-                    color = Color.White.copy(alpha = 0.8f),
+                    color = RhTokens.Canvas.copy(alpha = 0.8f),
                     modifier = Modifier.clickable { onRemove() },
                 )
             }
@@ -2193,7 +2209,7 @@ private fun RemotePhotoInteractiveStage(
                 .size(width = fittedWDp, height = fittedHDp)
                 .shadow(4.dp, RoundedCornerShape(18.dp))
                 .clip(RoundedCornerShape(18.dp))
-                .background(Color(0xFFE8EBF0))
+                .background(rh(0xFFE8EBF0, 0xFF2C2C2E))
                 .pointerInput(photoLearningMode, bindings, fittedW, fittedH) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
@@ -2426,8 +2442,8 @@ private fun RemotePhotoLeaderCalloutStage(
                     add(
                         GestureCalloutRow(
                             badge = if (effSingle.sendEnter) "点按" else "按住",
-                            badgeBg = Color(0xFFECFDF5),
-                            badgeFg = Color(0xFF047857),
+                            badgeBg = rh(0xFFECFDF5, 0xFF12301B),
+                            badgeFg = rh(0xFF047857, 0xFF30D158),
                             actionText = plainCalloutActionLabel(effSingle),
                         )
                     )
@@ -2436,8 +2452,8 @@ private fun RemotePhotoLeaderCalloutStage(
                         add(
                             GestureCalloutRow(
                                 badge = "单击",
-                                badgeBg = Color(0xFFEFF6FF),
-                                badgeFg = Color(0xFF1D4ED8),
+                                badgeBg = rh(0xFFEFF6FF, 0xFF12304F),
+                                badgeFg = rh(0xFF1D4ED8, 0xFF64B0FF),
                                 actionText = plainCalloutActionLabel(effSingle),
                             )
                         )
@@ -2446,8 +2462,8 @@ private fun RemotePhotoLeaderCalloutStage(
                         add(
                             GestureCalloutRow(
                                 badge = "双击",
-                                badgeBg = Color(0xFFF3E8FF),
-                                badgeFg = Color(0xFF7E22CE),
+                                badgeBg = rh(0xFFF3E8FF, 0xFF2E1A47),
+                                badgeFg = rh(0xFF7E22CE, 0xFFC084FC),
                                 actionText = plainCalloutActionLabel(effDouble),
                             )
                         )
@@ -2456,8 +2472,8 @@ private fun RemotePhotoLeaderCalloutStage(
                         add(
                             GestureCalloutRow(
                                 badge = "长按",
-                                badgeBg = Color(0xFFFFF7ED),
-                                badgeFg = Color(0xFFC2410C),
+                                badgeBg = rh(0xFFFFF7ED, 0xFF3A2A12),
+                                badgeFg = rh(0xFFC2410C, 0xFFFF9F0A),
                                 actionText = plainCalloutActionLabel(effLong),
                             )
                         )
@@ -2610,7 +2626,7 @@ private fun RemotePhotoLeaderCalloutStage(
                         .size(width = photoWDp, height = photoHDp)
                         .shadow(3.dp, RoundedCornerShape(16.dp))
                         .clip(RoundedCornerShape(16.dp))
-                        .background(Color(0xFFEEF1F5)),
+                        .background(rh(0xFFEEF1F5, 0xFF2C2C2E)),
                 ) {
                     Image(
                         bitmap = imageBitmap,
@@ -2647,9 +2663,9 @@ private fun RemotePhotoLeaderCalloutStage(
                             val lineColor = when {
                                 c.isLit -> RhTokens.Good
                                 c.isAppOverride -> RhTokens.Accent
-                                inLayerMode -> Color(0xFF94A3B8).copy(alpha = 0.45f)
+                                inLayerMode -> rh(0xFF94A3B8, 0xFF8E8E93).copy(alpha = 0.45f)
                                 c.isAssigned -> RhTokens.Accent.copy(alpha = 0.55f)
-                                else -> Color(0xFF94A3B8).copy(alpha = 0.40f)
+                                else -> rh(0xFF94A3B8, 0xFF8E8E93).copy(alpha = 0.40f)
                             }
                             val strokeW = when {
                                 c.isLit -> 2.2.dp.toPx()
@@ -2682,9 +2698,9 @@ private fun RemotePhotoLeaderCalloutStage(
                             val dotColor = when {
                                 c.isLit -> RhTokens.Good
                                 c.isAppOverride -> RhTokens.Accent
-                                inLayerMode -> Color(0xFF64748B)
+                                inLayerMode -> rh(0xFF64748B, 0xFF98989D)
                                 c.isAssigned -> RhTokens.Accent
-                                else -> Color(0xFF94A3B8)
+                                else -> rh(0xFF94A3B8, 0xFF8E8E93)
                             }
                             drawCircle(color = Color.White, radius = pinOuterR + 1.1.dp.toPx(), center = Offset(pinX, pinY))
                             drawCircle(color = dotColor, radius = pinOuterR, center = Offset(pinX, pinY))
@@ -2724,15 +2740,15 @@ private fun RemotePhotoLeaderCalloutStage(
                     val cardHeightDp = with(density) { heightPx.toDp() }
                     val bgColor = when {
                         card.isLit -> RhTokens.GoodSoft
-                        card.isAppOverride -> Color(0xFFF0F7FF)
-                        inLayerMode -> Color.White.copy(alpha = 0.78f)
-                        else -> Color.White
+                        card.isAppOverride -> rh(0xFFF0F7FF, 0xFF102540)
+                        inLayerMode -> rh(0xFFFFFFFF, 0xFF1C1C1E).copy(alpha = 0.78f)
+                        else -> rh(0xFFFFFFFF, 0xFF1C1C1E)
                     }
                     val borderColor = when {
                         card.isLit -> RhTokens.Good
                         card.isAppOverride -> RhTokens.Accent
                         inLayerMode -> RhTokens.Divider.copy(alpha = 0.75f)
-                        card.isAssigned -> Color(0xFFD6E4F5)
+                        card.isAssigned -> rh(0xFFD6E4F5, 0xFF1F3A5C)
                         else -> RhTokens.Divider
                     }
                     val borderWidth = if (card.isLit || card.isAppOverride) 1.4.dp else 0.9.dp
@@ -2934,6 +2950,8 @@ private fun RemotesTab(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
+                        RemoteThumb(remote.photoPath)
+                        Spacer(modifier = Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f).padding(end = 8.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -2984,6 +3002,50 @@ private fun RemotesTab(
     }
 }
 
+/** 「遥控器」列表里每只遥控器前的小图：导入时拍的照片，和电脑端「我的遥控器」一样；没照片时画个轮廓。 */
+@Composable
+private fun RemoteThumb(photoPath: String?) {
+    val thumb by produceState<android.graphics.Bitmap?>(initialValue = null, photoPath) {
+        value = withContext(Dispatchers.IO) { photoPath?.let { decodeThumb(it, 240) } }
+    }
+    Box(
+        modifier = Modifier
+            .size(width = 48.dp, height = 64.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(RhTokens.SubtleFill)
+            .border(0.75.dp, RhTokens.Divider, RoundedCornerShape(10.dp)),
+        contentAlignment = Alignment.Center,
+    ) {
+        val bmp = thumb
+        if (bmp != null) {
+            Image(
+                bitmap = bmp.asImageBitmap(),
+                contentDescription = null,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.fillMaxSize().padding(3.dp),
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .size(width = 16.dp, height = 38.dp)
+                    .border(1.5.dp, RhTokens.InkSecondary.copy(alpha = 0.45f), RoundedCornerShape(8.dp)),
+            )
+        }
+    }
+}
+
+/** Decode a photo just big enough for a thumbnail (longest side about [maxSide] px). */
+private fun decodeThumb(path: String, maxSide: Int): android.graphics.Bitmap? {
+    if (!File(path).exists()) return null
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(path, bounds)
+    val longest = maxOf(bounds.outWidth, bounds.outHeight)
+    if (longest <= 0) return null
+    var sample = 1
+    while (longest / (sample * 2) >= maxSide) sample *= 2
+    return BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
+}
+
 /* ─────────────────────────── TAB 2: 设置 ─────────────────────────── */
 
 @Composable
@@ -3024,6 +3086,11 @@ private fun SettingsTab(
             }
         }
 
+        Text("外观", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = RhTokens.InkSecondary, modifier = Modifier.padding(start = 6.dp))
+        GroupedListSurface {
+            AppearanceRow()
+        }
+
         Text("框选导航与虚拟鼠标", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = RhTokens.InkSecondary, modifier = Modifier.padding(start = 6.dp))
         GroupedListSurface {
             Column(
@@ -3060,7 +3127,7 @@ private fun SettingsTab(
                                 modifier = Modifier
                                     .weight(1f)
                                     .clip(RoundedCornerShape(8.dp))
-                                    .background(if (selected) RhTokens.Canvas else Color.Transparent)
+                                    .background(if (selected) rh(0xFFFFFFFF, 0xFF48484A) else Color.Transparent)
                                     .clickable { onSetCursorSpeedLevel(level) }
                                     .padding(vertical = 8.dp),
                                 contentAlignment = Alignment.Center,
@@ -3310,7 +3377,7 @@ private fun RemoteSwitcherSheet(
                     Button(
                         onClick = { onRenameActive(renameInput) },
                         shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = RhTokens.InkPrimary),
+                        colors = ButtonDefaults.buttonColors(containerColor = RhTokens.InkPrimary, contentColor = RhTokens.Canvas),
                     ) {
                         Text("改名")
                     }
@@ -3400,6 +3467,50 @@ private fun GroupedListSurface(content: @Composable () -> Unit) {
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             content()
+        }
+    }
+}
+
+/** 外观：跟随系统 / 浅色 / 深色，选完立即生效并记在本机。 */
+@Composable
+private fun AppearanceRow() {
+    val ctx = LocalContext.current
+    Column(
+        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = if (RhTheme.pref == "auto") "跟随系统（当前${if (RhTheme.dark) "深色" else "浅色"}）" else "已固定，随时可切回跟随系统",
+            fontSize = 13.sp,
+            color = RhTokens.InkSecondary,
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(RhTokens.SubtleFill)
+                .padding(3.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            listOf("auto" to "跟随系统", "light" to "浅色", "dark" to "深色").forEach { (value, label) ->
+                val selected = RhTheme.pref == value
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (selected) rh(0xFFFFFFFF, 0xFF48484A) else Color.Transparent)
+                        .clickable { RhTheme.set(ctx, value) }
+                        .padding(vertical = 8.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = label,
+                        fontSize = 13.sp,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (selected) RhTokens.Accent else RhTokens.InkSecondary,
+                    )
+                }
+            }
         }
     }
 }

@@ -3740,6 +3740,80 @@ fn long_press_repeat_only_fires_operations_safe_to_repeat() {
 }
 
 #[test]
+fn hold_single_keeps_the_tap_key_pressed_like_a_real_keyboard() {
+    let dir = std::env::temp_dir().join(format!("remotehub-hold-single-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let platform = MockPlatform::default();
+    let engine_with = |keys: &[&str], double: Action| {
+        let mut lib = sample_library();
+        let b = &mut lib.remotes[0].profiles[0].buttons[0];
+        b.action = Action::Shortcut {
+            keys: keys.iter().map(|k| k.to_string()).collect(),
+        };
+        b.double_action = double;
+        b.long_action = Action::HoldSingle;
+        let mut engine = RuntimeEngine::new(dir.clone(), None);
+        engine.set_library(lib, &platform).unwrap();
+        let _ = platform.take();
+        engine
+    };
+
+    // Short press: down at once, up on release, never a separate tap.
+    let mut engine = engine_with(&["right"], Action::None);
+    key_event(&mut engine, &platform, "hid:7:40", true, 100);
+    engine.tick(140, &platform);
+    key_event(&mut engine, &platform, "hid:7:40", false, 180);
+    assert_eq!(platform.take(), vec!["keys:right:down", "keys:right:up"]);
+
+    // Long hold: key auto-repeats after ~500 ms like a keyboard, stops on release.
+    key_event(&mut engine, &platform, "hid:7:40", true, 1000);
+    key_event(&mut engine, &platform, "hid:7:40", true, 1050); // remote's own repeat: ignored
+    for t in (1040..=2000).step_by(40) {
+        engine.tick(t, &platform);
+    }
+    key_event(&mut engine, &platform, "hid:7:40", false, 2000);
+    for t in (2040..=2400).step_by(40) {
+        engine.tick(t, &platform);
+    }
+    let ev = platform.take();
+    assert_eq!(ev.first().map(String::as_str), Some("keys:right:down"));
+    assert_eq!(ev.last().map(String::as_str), Some("keys:right:up"));
+    let repeats = ev.iter().filter(|e| *e == "keys:right:down").count() - 1;
+    assert!((8..=14).contains(&repeats), "expected keyboard-like repeats, got {repeats}: {ev:?}");
+    assert!(!ev.iter().any(|e| e.starts_with("tap:")), "{ev:?}");
+
+    // A combination keeps the modifier down; only the main key repeats.
+    let mut engine = engine_with(&["shift", "right"], Action::None);
+    key_event(&mut engine, &platform, "hid:7:40", true, 100);
+    for t in (140..=800).step_by(40) {
+        engine.tick(t, &platform);
+    }
+    key_event(&mut engine, &platform, "hid:7:40", false, 800);
+    let ev = platform.take();
+    assert_eq!(ev.first().map(String::as_str), Some("keys:shift+right:down"));
+    assert!(ev.contains(&"keys:right:down".to_string()), "{ev:?}");
+    assert_eq!(ev.last().map(String::as_str), Some("keys:shift+right:up"));
+
+    // Held past the 60 s safety cap: released automatically and repeats stop.
+    key_event(&mut engine, &platform, "hid:7:40", true, 10_000);
+    engine.tick(70_100, &platform);
+    let _ = platform.take();
+    engine.tick(70_200, &platform);
+    assert!(platform.take().is_empty());
+    key_event(&mut engine, &platform, "hid:7:40", false, 70_300);
+
+    // With a double-tap set the press must wait, so 「按住不放」 does not apply.
+    let mut engine = engine_with(&["right"], Action::Common { target: "select_all".into() });
+    key_event(&mut engine, &platform, "hid:7:40", true, 100);
+    for t in (140..=1500).step_by(40) {
+        engine.tick(t, &platform);
+    }
+    key_event(&mut engine, &platform, "hid:7:40", false, 1500);
+    assert!(!platform.take().iter().any(|e| e == "keys:right:down"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn nine_key_with_an_incomplete_layout_does_not_open() {
     let dir = std::env::temp_dir().join(format!("remotehub-nk-incomplete-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

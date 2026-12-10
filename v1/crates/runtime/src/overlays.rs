@@ -245,6 +245,7 @@ pub fn format_action_brief(action: &Action) -> String {
         Action::MouseMove { .. } => "鼠标移动模式".to_string(),
         Action::MacShortcut { target } => format!("快捷指令 · {target}"),
         Action::RepeatSingle => "连发单击".to_string(),
+        Action::HoldSingle => "按住不放".to_string(),
     }
 }
 

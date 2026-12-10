@@ -85,6 +85,11 @@ describe("access verdicts and boundaries", () => {
     expect(remoteKindOf({ transport: "蓝牙", vendor: 0x18d1, product: 0x9450 })).toBe("partial_bt");
     expect(remoteKindOf({ transport: "蓝牙", vendor: 0x0416, product: 0x0300 })).toBe("dongle_bt");
     expect(remoteKindOf({ transport: "蓝牙", vendor: 0x2717, product: 0x32b8 })).toBe("dongle_bt");
+    // The 2717:32B8 batch whose voice speaks ATV Voice works on the computer's own Bluetooth.
+    const atvBatch = { transport: "蓝牙", vendor: 0x2717, product: 0x32b8, voice_protocol: "atv_voice" };
+    expect(remoteKindOf(atvBatch)).toBe("standard_bt");
+    expect(deviceMicLevel(dev(atvBatch))).toBe("direct");
+    expect(remoteKindOf({ ...atvBatch, id: "ble:aa" })).toBe("dongle_bt");
     // Unknown remotes: by how they reached the computer.
     expect(remoteKindOf({ transport: "USB", vendor: 0x1234, product: 0x0001 })).toBe("receiver");
     expect(remoteKindOf({ transport: "Bluetooth", vendor: 0x1234, product: 0x0002 })).toBe("standard_bt");
@@ -103,7 +108,7 @@ describe("access verdicts and boundaries", () => {
 
   it("builds an AI request with boundary facts but no serials", () => {
     const text = aiRequest({
-      version: "1.0.0-rc.2",
+      version: "1.0.0",
       step: "no_signal",
       kase: "vendor_page",
       kind: "receiver",

@@ -69,12 +69,22 @@ const KNOWN_KINDS: [readonly [number, number], RemoteKind][] = [
 ];
 
 export function remoteKindOf(
-  dev: { transport: string; vendor: number; product: number; id?: string; rejected_by_system?: boolean },
+  dev: {
+    transport: string;
+    vendor: number;
+    product: number;
+    id?: string;
+    rejected_by_system?: boolean;
+    voice_protocol?: string | null;
+  },
   opts: { keysDropped?: boolean } = {}
 ): RemoteKind | null {
   if (dev.id?.startsWith("ble:") || dev.rejected_by_system) return "dongle_bt";
   const known = KNOWN_KINDS.find(([pair]) => isPair(dev, pair));
-  if (known) return known[1];
+  // One 2717:32B8 batch (system name RC001) speaks ATV Voice over the computer's own Bluetooth:
+  // once its voice service is found it needs no dongle, so classify it by its keys instead.
+  const builtInVoice = isBluetooth(dev.transport) && dev.voice_protocol === "atv_voice";
+  if (known && !(known[1] === "dongle_bt" && builtInVoice)) return known[1];
   if (isBluetooth(dev.transport)) return opts.keysDropped ? "partial_bt" : "standard_bt";
   if (dev.transport.toUpperCase().includes("USB")) return "receiver";
   return null;

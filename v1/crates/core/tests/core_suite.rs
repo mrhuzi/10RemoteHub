@@ -965,6 +965,47 @@ fn repeat_single_validation_and_coexistence_with_double_click() {
 }
 
 #[test]
+fn hold_single_round_trips_and_is_long_press_only() {
+    use remotehub_core::model::{Button, Profile};
+
+    let raw = r#"{"kind":"hold_single"}"#;
+    let parsed: Action = serde_json::from_str(raw).unwrap();
+    assert_eq!(parsed, Action::HoldSingle);
+    assert_eq!(serde_json::to_string(&parsed).unwrap(), raw);
+    assert!(serde_json::from_str::<Action>(r#"{"kind":"hold_single","keys":["a"]}"#).is_err());
+
+    // Without double-click the engine presses on down itself; no gesture timer in between.
+    assert!(!KeyGesture::needed(&Action::None, &Action::HoldSingle));
+
+    let mut prof = Profile {
+        id: "p-hold".into(),
+        name: "测试".into(),
+        vendor: 0x0416,
+        product: 0x0602,
+        image: String::new(),
+        version: 1,
+        buttons: vec![Button {
+            id: "b1".into(),
+            name: "右".into(),
+            trigger: "hid:7:79".into(),
+            extra_triggers: vec![],
+            action: Action::Shortcut {
+                keys: vec!["right".into()],
+            },
+            double_action: Action::None,
+            long_action: Action::HoldSingle,
+            rect: [0.2, 0.2, 0.1, 0.1],
+            role: String::new(),
+            raw_packet: None,
+        }],
+        app_layers: vec![],
+    };
+    assert!(prof.validate(Some("darwin")).is_ok());
+    prof.buttons[0].double_action = Action::HoldSingle;
+    assert!(prof.validate(Some("darwin")).is_err());
+}
+
+#[test]
 fn updater_enforces_exact_architecture_and_0416_voice_key_auto_binds() {
     use remotehub_core::model::RECEIVER_0416_VOICE_TRIGGER;
     use remotehub_core::updater::{UpdateError, parse_release_manifest};

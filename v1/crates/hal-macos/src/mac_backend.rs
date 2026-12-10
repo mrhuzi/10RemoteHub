@@ -9,7 +9,8 @@ use crate::mac_ax::{
     mac_probe_ui_element, mac_run_app_menu, mac_run_ui_element,
 };
 use crate::mac_keys::{
-    cg_mouse_button, cg_mouse_double_click, cg_move_mouse_delta, cg_scroll, cg_send_keys,
+    cg_mouse_button, cg_mouse_double_click, cg_move_mouse_delta, cg_repeat_keys, cg_scroll,
+    cg_send_keys,
     cg_send_media, cg_symbolic_hotkey, cg_tap_keys, cg_type_text, mac_frontmost_bundle_id,
 };
 use crate::shortcuts::launch_mac_shortcut;
@@ -346,6 +347,10 @@ impl PlatformBackend for MacPlatformBackend {
 
     fn tap_keys(&self, keys: &[String]) -> Result<(), String> {
         cg_tap_keys(keys)
+    }
+
+    fn repeat_keys(&self, keys: &[String]) -> Result<(), String> {
+        cg_repeat_keys(keys)
     }
 
     fn send_media(&self, op: &str) -> Result<(), String> {

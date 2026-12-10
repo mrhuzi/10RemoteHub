@@ -14,6 +14,7 @@ import {
   subscribeRuntimeEvents,
 } from "../api";
 import { initLocaleFromSettings, parseLanguagePref, setLanguagePref } from "../i18n";
+import { initThemeFromSettings } from "../theme";
 import type { CommonActionEntry, HudSnapshot, RemoteLibraryData } from "../types";
 import { HudOverlay } from "./HudOverlay";
 
@@ -35,6 +36,7 @@ export function HudWindow() {
       .then(({ library }) => {
         setLibrary(library);
         initLocaleFromSettings(library.settings);
+        initThemeFromSettings(library.settings);
         const p = (library.settings?.input_overlays ?? {}) as Record<string, unknown>;
         const op = typeof p.opacity === "number" ? Math.min(100, Math.max(65, p.opacity)) : 88;
         setPrefs({ opacity: op, compact: p.nine_compact === true });

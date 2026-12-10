@@ -305,7 +305,8 @@ fn kinds_payload() -> Value {
         {"kind": "app_menu", "name": "应用菜单命令", "gestures": ["tap", "double", "hold"]},
         {"kind": "mouse", "name": "鼠标按键", "gestures": ["tap"]},
         {"kind": "mac_shortcut", "name": "运行快捷指令", "gestures": ["tap", "double", "hold"], "note": "仅 macOS 支持"},
-        {"kind": "repeat_single", "name": "连发单击动作", "gestures": ["hold"], "note": "按住不放时连续重复当前单击动作，可与双击同时使用"}
+        {"kind": "repeat_single", "name": "连发单击动作", "gestures": ["hold"], "note": "按住不放时连续重复当前单击动作，可与双击同时使用"},
+        {"kind": "hold_single", "name": "按住不放", "gestures": ["hold"], "note": "按下时按住单击设的按键、松手才松开，和按住真键盘一样；单击须为按键或组合键，不能同时设双击"}
     ]);
     json!({
         "ok": true,
@@ -582,6 +583,13 @@ fn run(cli: Cli) -> Result<Value, CliErr> {
                         "请使用 --gesture hold。",
                     ));
                 }
+                if slot != GestureSlot::Long && matches!(parsed, Action::HoldSingle) {
+                    return Err(CliErr::new(
+                        EXIT_REJECTED,
+                        "「按住不放」只能用于长按手势。",
+                        "请使用 --gesture hold。",
+                    ));
+                }
                 mutate_locked(&dir, cli.dry_run, |lib| {
                     let remote = lib.active_remote_mut().ok_or_else(|| {
                         CliErr::new(EXIT_NOT_FOUND, "还没有添加遥控器。", "先在主程序里添加遥控器。")
@@ -642,6 +650,11 @@ fn run(cli: Cli) -> Result<Value, CliErr> {
                             ))
                     {
                         Some("提示：当前「单击」未配置可连发的动作，请同时为 --gesture tap 设置按键/常见操作/文本动作后才会生效。")
+                    } else if matches!(button.long_action, Action::HoldSingle)
+                        && (!matches!(button.action, Action::Shortcut { .. })
+                            || !button.double_action.is_none())
+                    {
+                        Some("提示：「按住不放」要求「单击」是按键或组合键，且没有设置双击，否则不生效。")
                     } else {
                         None
                     };
@@ -730,11 +743,11 @@ fn run(cli: Cli) -> Result<Value, CliErr> {
             } => {
                 let parsed = parse_action_arg(&action)?;
                 if gesture.to_slot() != GestureSlot::Long
-                    && matches!(parsed, Action::RepeatSingle)
+                    && matches!(parsed, Action::RepeatSingle | Action::HoldSingle)
                 {
                     return Err(CliErr::new(
                         EXIT_REJECTED,
-                        "「连发单击动作」只能用于长按手势。",
+                        "「连发单击动作」和「按住不放」只能用于长按手势。",
                         "请使用 --gesture hold。",
                     ));
                 }

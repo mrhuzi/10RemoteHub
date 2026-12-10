@@ -1,40 +1,40 @@
 <p align="right"><a href="README.md">简体中文</a> | <strong>English</strong></p>
 
-# 10RemoteHub
+<p align="center"><img src="v1/docs/images/banner.en.png" alt="10RemoteHub: idle remotes, supercharged" width="100%"></p>
 
-**Turn a TV set-top box remote, air mouse, or other physical remote — or your phone via WeChat QR scan — into a shortcut pad, touchpad, 9-key input device, and voice-input trigger on macOS and Windows.**
+<p align="center"><strong>Turn a spare TV set-top box remote or air mouse into a shortcut pad, 9-key input and voice-input button for your computer and Android phone;<br>no remote at hand? Scan a QR code in WeChat and your phone becomes a remote for your computer.</strong></p>
 
-> This is v1.0 (a ground-up Rust + Tauri rewrite), currently a release candidate (`1.0.0-rc.2`). The previous stable release is [0.3.1](https://github.com/yizhixiaoheigou/10RemoteHub/releases/tag/v0.3.1), with its source preserved under the [`v0.3.1` tag](https://github.com/yizhixiaoheigou/10RemoteHub/tree/v0.3.1). Existing `0.3.x` configurations load directly in 1.0 and migrate automatically.
->
-> **UI Language**: Built-in Chinese (`简体中文`) and English (`English`) UI — automatically matches your system language, and can be switched anytime in **Settings → Language**.
+<p align="center">
+  <a href="https://github.com/yizhixiaoheigou/10RemoteHub/releases/latest"><img src="https://img.shields.io/github/v/release/yizhixiaoheigou/10RemoteHub?include_prereleases&label=download&color=0071e3" alt="download"></a>
+  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Android-1d1d1f" alt="platform">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-15803d" alt="MIT"></a>
+  <a href="https://github.com/yizhixiaoheigou/10RemoteHub/stargazers"><img src="https://img.shields.io/github/stars/yizhixiaoheigou/10RemoteHub?style=flat&color=f5a623" alt="stars"></a>
+</p>
 
-## Which Category Does Your Remote Belong To?
+<p align="center"><a href="https://github.com/yizhixiaoheigou/10RemoteHub/releases/latest"><b>Download the latest release</b></a> · <a href="#let-an-ai-assistant-guide-your-setup">Let an AI guide your setup</a> · <a href="#which-category-does-your-remote-belong-to">Will my remote work?</a> · <a href="CHANGELOG.md">Changelog</a></p>
 
-When you add a remote, the app detects its category automatically. The four categories only differ in the first connection step:
+## Three Ways to Use It
 
-| Category | What Kind of Remote | How to Connect | Verified Hardware |
-|---|---|---|---|
-| 1. 2.4G Receiver Remote | Comes with a small USB 2.4G receiver | Plug in the receiver (pair it with the remote first if bought separately); on Windows, click **Let App Take Over Receiver** once | Carrier set-top box 2.4G voice remote `0416:0602` |
-| 2. Standard Bluetooth Remote | Air mouse or Bluetooth keyboard where every key works after pairing | Pair in system Bluetooth settings | Bluetooth air mouse `620A:0407` |
-| 3. Partially-Read Bluetooth Remote | Pairs normally, but the OS drops some keys | Pair first, then install the Key Helper component when prompted (Windows requires a full Restart) | Google Remote `18D1:9450` |
-| 4. USB Bluetooth Dongle Direct Remote | Built-in Bluetooth cannot pair, the OS rejects it, or voice frames drop heavily | Plug in an external USB Bluetooth dongle and scan under **External USB Bluetooth Dongle Direct** (on Windows, click **Switch to Direct Mode** once) | Carrier BLE set-top box remote `0416:0300`, Xiaomi Universal Remote `2717:32B8` |
+| Use | In short |
+|---|---|
+| 🖥️ **Remote → computer** (macOS / Windows) | Separate Tap / Double-Tap / Hold actions per key: switch apps, send shortcuts, scroll and page, 9-grid panel; hold the voice key to dictate through the remote's microphone |
+| 📱 **Remote → phone** (Android) | Pair over Bluetooth or plug the receiver in via OTG to switch apps, tap on-screen buttons, use grid navigation and type with 9 keys |
+| 📲 **Phone → computer** (no physical remote) | On the same Wi-Fi, scan with WeChat and your phone becomes a touchpad, air mouse and custom button deck for your computer |
 
-A **2.4G receiver** and a **USB Bluetooth dongle** look similar, but they are different hardware: a 2.4G receiver is dedicated to and paired with its own remote (Category 1), whereas a Bluetooth dongle is a generic USB Bluetooth adapter used for Category 3/4 Bluetooth remotes. They are not interchangeable.
-
-Not currently supported: IR (infrared) remotes (computers have no IR receiver), and remotes using proprietary protocols that the app cannot yet decode.
-
-For per-platform verification status, voice protocols, and step-by-step instructions, see [The Four Remote Categories](v1/docs/REMOTE-TYPES.en.md).
+<p align="center"><img src="v1/docs/images/app-mapping.en.png" alt="Key Mapping screen: click a key on the remote, pick an action on the right" width="100%"></p>
 
 ## What It Can Do
 
 - **Photo-based key learning for any model**: Import a front photo of your remote (drag the four corners to rectify perspective), click a button on the photo, then press the physical key to bind it.
-- **WeChat Phone QR Remote (no hardware needed)**: Choose **+ Add Device → Phone QR Remote**, scan with WeChat on the same Wi-Fi to open the "Squirrel Remote" Mini-Program and pair — turning your phone into a touchpad, air mouse, and customizable `12×16` shortcut deck (editable directly on your computer).
-- **Shortcuts and productivity actions**: Separate actions for Tap, Double-Tap, and Hold, with hold-to-repeat; built-in **104-key visual keyboard picker ("Pick Keys")** for OS-intercepted combos such as `Win + H`; automatic per-app profile switching based on the active foreground window; text typing, 9-grid action overlays, 9-key Chinese Pinyin input, multi-step macros, mouse actions & pointer-move mode, native menu/UI control clicking, and macOS Shortcuts.
+- **WeChat Phone QR Remote (no hardware needed)**: Choose **+ Add Device → Phone QR Remote**, scan with WeChat on the same Wi-Fi to open the 「飞鼠遥控器」 (Air Mouse Remote) Mini-Program and pair — turning your phone into a touchpad, air mouse, and customizable `12×16` shortcut deck (editable directly on your computer).
+- **Shortcuts and productivity actions**: Separate actions for Tap, Double-Tap, and Hold; Hold can repeat the Tap action or keep its key pressed like a real keyboard (hold → to fast-forward a video); built-in **104-key visual keyboard picker ("Pick Keys")** for OS-intercepted combos such as `Win + H`; automatic per-app profile switching based on the active foreground window; text typing, 9-grid action overlays, 9-key Chinese Pinyin input, multi-step macros, mouse actions & pointer-move mode, native menu/UI control clicking, and macOS Shortcuts.
 - **Speak through the remote's microphone**: Recognizes four hardware voice formats (`0416:0602`, `FIBER0D`, `ATV Voice`, and HID mSBC), decodes locally on your machine, and feeds your preferred speech-to-text input method or dictation tool through a virtual microphone.
 - **Voice input without a remote mic**: Use the remote's voice button to trigger your dictation shortcut while speaking into your computer's microphone.
 - **AI-assisted setup and troubleshooting**: When stuck, click **Copy Help Request for AI**. An AI assistant can follow [v1/SKILL.en.md](v1/SKILL.en.md) to identify your remote category and walk through step-by-step checks; the bundled `10remotehub-cli` lets you or an AI safely inspect and edit mappings.
 
 ## Installation
+
+**UI Language**: Built-in Chinese (`简体中文`) and English (`English`) UI — automatically matches your system language, and can be switched anytime in **Settings → Language**.
 
 Download the installer for your OS from [GitHub Releases](https://github.com/yizhixiaoheigou/10RemoteHub/releases) and verify it against `SHA256SUMS.txt` on the same page.
 
@@ -54,6 +54,23 @@ Download the installer for your OS from [GitHub Releases](https://github.com/yiz
 1. **Launch the app**: Closing the window keeps 10RemoteHub running in the macOS menu bar (or Windows system tray). Click the tray icon → **Quit** to exit completely.
 2. **Add a remote**: Open **My Remotes → Add Remote**, pick your device, press any button to verify communication, then import a front photo and learn keys one by one.
 3. **Configure actions and voice**: Under **Key Mapping**, click a key on the photo and choose an action on the right — changes apply immediately. Under **Voice Settings**, choose the mic source and record the trigger shortcut used by your speech input method.
+
+## Which Category Does Your Remote Belong To?
+
+When you add a remote, the app detects its category automatically. The four categories only differ in the first connection step:
+
+| Category | What Kind of Remote | How to Connect | Verified Hardware |
+|---|---|---|---|
+| 1. 2.4G Receiver Remote | Comes with a small USB 2.4G receiver | Plug in the receiver (pair it with the remote first if bought separately); on Windows, click **Let App Take Over Receiver** once | Carrier set-top box 2.4G voice remote `0416:0602` |
+| 2. Standard Bluetooth Remote | Air mouse or Bluetooth keyboard where every key works after pairing | Pair in system Bluetooth settings | Bluetooth air mouse `620A:0407` |
+| 3. Partially-Read Bluetooth Remote | Pairs normally, but the OS drops some keys | Pair first, then install the Key Helper component when prompted (Windows requires a full Restart) | Google Remote `18D1:9450` |
+| 4. USB Bluetooth Dongle Direct Remote | Built-in Bluetooth cannot pair, the OS rejects it, or voice frames drop heavily | Plug in an external USB Bluetooth dongle and scan under **External USB Bluetooth Dongle Direct** (on Windows, click **Switch to Direct Mode** once) | Carrier BLE set-top box remote `0416:0300`, Xiaomi Universal Remote `2717:32B8` |
+
+A **2.4G receiver** and a **USB Bluetooth dongle** look similar, but they are different hardware: a 2.4G receiver is dedicated to and paired with its own remote (Category 1), whereas a Bluetooth dongle is a generic USB Bluetooth adapter used for Category 3/4 Bluetooth remotes. They are not interchangeable.
+
+Not currently supported: IR (infrared) remotes (computers have no IR receiver), and remotes using proprietary protocols that the app cannot yet decode.
+
+For per-platform verification status, voice protocols, and step-by-step instructions, see [The Four Remote Categories](v1/docs/REMOTE-TYPES.en.md).
 
 ## Let an AI Assistant Guide Your Setup
 
@@ -103,6 +120,7 @@ curl -fsSL https://raw.githubusercontent.com/yizhixiaoheigou/10RemoteHub/main/AI
 ## Updating & Uninstalling
 
 - **Updating**: On desktop, click **Check for Updates** in the app for a one-click download and install; the Android app reminds you on launch and offers a manual check under **Settings → About & Updates** (the first update asks you to allow "Install unknown apps"). Every update verifies the publisher signature and installer hash; where direct GitHub downloads are slow (e.g. mainland China), backup download lines are used automatically (from `1.0.0-rc.2`; download older versions manually once). You can also run the new installer over the existing installation. Your settings, bindings, and Windows takeover state are preserved.
+- **Upgrading from 0.3.x**: Install 1.0 directly; your existing configuration loads and migrates automatically.
 - **Uninstalling (Windows)**: Uninstall 10RemoteHub from **Settings → Apps**. This automatically restores USB receiver drivers, Bluetooth dongle drivers, and removes the Key Helper service. VB-CABLE is left installed; to remove it, download VB-CABLE from VB-Audio's website, run the installer as administrator, and click **Remove Driver**.
 - **Uninstalling (macOS)**: Run [`v1/apps/desktop/packaging/macos/uninstall_macos.sh`](v1/apps/desktop/packaging/macos/uninstall_macos.sh) from Terminal to remove the app, capture helper, and virtual microphone (system audio pauses briefly for 1–2 seconds). Configs are preserved by default; pass `--purge-config` to back up and clear them. If you installed the Category 3 Bluetooth profile, remove it in **System Settings → General → Device Management**.
 

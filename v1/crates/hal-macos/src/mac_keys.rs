@@ -303,6 +303,7 @@ mod native {
     const K_CG_EVENT_OTHER_MOUSE_DOWN: u32 = 25;
     const K_CG_EVENT_OTHER_MOUSE_UP: u32 = 26;
     const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
+    const K_CG_KEYBOARD_EVENT_AUTOREPEAT: u32 = 8;
     const K_CG_MOUSE_EVENT_DELTA_X: u32 = 4;
     const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
 
@@ -389,6 +390,26 @@ mod native {
                 } else {
                     HELD_MOD_BITS.fetch_and(!bit, Ordering::SeqCst);
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Re-post key-downs marked as auto-repeat, as macOS does while a real key stays held.
+    pub fn repeat_keys(keys: &[String]) -> Result<(), String> {
+        for k in keys {
+            let vk = mac_vk_code(k).ok_or_else(|| format!("macOS 不支持此按键：{k}"))?;
+            let held = mac_flags_from_held_bits(HELD_MOD_BITS.load(Ordering::SeqCst))
+                | mac_inherent_vk_flags(vk);
+            unsafe {
+                let ev = CGEventCreateKeyboardEvent(ptr::null(), vk, true);
+                if ev.is_null() {
+                    return Err("无法创建键盘事件，请确认已授予辅助功能权限".to_string());
+                }
+                CGEventSetFlags(ev, held);
+                CGEventSetIntegerValueField(ev, K_CG_KEYBOARD_EVENT_AUTOREPEAT, 1);
+                CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                CFRelease(ev);
             }
         }
         Ok(())
@@ -916,6 +937,18 @@ pub fn cg_send_keys(keys: &[String], down: bool) -> Result<(), String> {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (keys, down);
+        Err("仅支持 macOS".to_string())
+    }
+}
+
+pub fn cg_repeat_keys(keys: &[String]) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        native::repeat_keys(keys)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = keys;
         Err("仅支持 macOS".to_string())
     }
 }

@@ -59,7 +59,10 @@ jobs:
         if: steps.fiber0d.outcome == 'failure'
         working-directory: v1
         run: |
-          tail -c 20000 fiber0d.log | sed "s/^/::error title=fiber0d-log::/" || true
+          echo "=== tail -40 ===" | sed "s/^/::error title=head::/"
+          tail -40 fiber0d.log | sed "s/^/::error title=fiber0d-tail::/" || true
+          echo "=== markers ===" | sed "s/^/::error title=head::/"
+          grep -n -E "FAILED|^failures|panicked|error(\[E[0-9]+\])?:|test result" fiber0d.log | tail -30 | sed "s/^/::error title=fiber0d-hit::/" || true
           exit 0
 
       - name: cargo test (all core)
@@ -74,7 +77,8 @@ jobs:
         if: steps.allcore.outcome == 'failure'
         working-directory: v1
         run: |
-          tail -c 20000 allcore.log | sed "s/^/::error title=allcore-log::/" || true
+          tail -40 allcore.log | sed "s/^/::error title=allcore-tail::/" || true
+          grep -n -E "FAILED|^failures|panicked|test result" allcore.log | tail -30 | sed "s/^/::error title=allcore-hit::/" || true
           exit 0
 
       - name: Fail if fiber0d suite failed

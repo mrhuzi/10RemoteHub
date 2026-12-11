@@ -1,33 +1,11 @@
 diff --git a/v1/crates/core/src/protocols.rs b/v1/crates/core/src/protocols.rs
-index 3297bf1..44ee11c 100644
+index 3297bf1..bccb4b7 100644
 --- a/v1/crates/core/src/protocols.rs
 +++ b/v1/crates/core/src/protocols.rs
-@@ -17,11 +17,13 @@ pub const FIBER0D_PAIR: (u16, u16) = (0x0416, 0x0300);
- pub const FIBER0D_VERIFIED_FIRMWARE: &str = "FIBER0D_U_R01_592_34516";
- pub const FIBER0D_REPORT_MAP_SHA256: &str =
-     "733334cbea2e5bd20b281552735c580b8e3aae1987001eb08c7be841581000a3";
--pub const FIBER0D_KNOWN_REPORT_MAP_SHA256S: [&str; 2] = [
-+pub const FIBER0D_KNOWN_REPORT_MAP_SHA256S: [&str; 3] = [
-     FIBER0D_REPORT_MAP_SHA256,
-     // Issue #18 (`XFRSD806_B304_1301_R01_11477`): identical to the verified map except
-     // Consumer Control Report ID 3 Usage/Logical Maximum is 0x029C instead of 0x03FF.
-     "e368292bcebb0f13ee1bbc39087aac3654658e7829390a7fc535d455cdb2acff",
-+    // `CMZDB30_B304_1601_R01_11588`: vendor reports declared at 255 bytes, lenient frame tail.
-+    FIBER0D_WIDE_REPORT_MAP_SHA256,
- ];
- pub const FIBER0D_VOICE_COMMAND_REPORT: u8 = 0xFB;
- pub const FIBER0D_VOICE_KEY_REPORT: u8 = 0xF8;
-@@ -29,6 +31,18 @@ pub const FIBER0D_VOICE_STATUS_REPORT: u8 = 0xF9;
+@@ -29,6 +29,11 @@ pub const FIBER0D_VOICE_STATUS_REPORT: u8 = 0xF9;
  pub const FIBER0D_VOICE_FRAME_REPORT: u8 = 0xFC;
  pub const FIBER0D_VOICE_KEY_USAGE: &str = "hid:7:234";
  pub const FIBER0D_VOICE_TAIL_MS: u64 = 80;
-+/// `CMZDB30_B304_1601_R01_11588`: same VID:PID and the same 0xF8/0xFC voice layout, but
-+/// the Report Map declares the vendor reports at 255 bytes (`95 FF`) while every
-+/// notification on the air is 20 bytes, and the 3rd fragment carries a running counter in
-+/// its tail instead of the `seq + fragment echo` the verified build sends. Verified offline
-+/// from `ble-direct.log`: 385 reassembled frames decode as G.722.1 with 0 conceal.
-+pub const FIBER0D_WIDE_REPORT_MAP_SHA256: &str =
-+    "236b8cc1d4c0f1d3102f48ebd9b4b600f71bc387994084d2b1e9eb4d970ee024";
 +/// The verified build reports the voice key as `hid:7:234` (`0xEA`); `CMZDB30_*` reports it
 +/// as `hid:7:62` (`0x3E`).
 +pub const FIBER0D_WIDE_VOICE_KEY_USAGE: &str = "hid:7:62";
@@ -36,7 +14,41 @@ index 3297bf1..44ee11c 100644
  pub const BLE_FALLBACK_VENDOR: u16 = 0xF1BE;
  
  pub const ATV_VOICE_SERVICE: &str = "ab5e0001-5a21-4f05-bc7d-af01f617b664";
-@@ -612,9 +626,19 @@ struct Fiber0dFragments {
+@@ -249,6 +254,25 @@ pub fn has_fiber0d_report_structure(report_map: &[u8]) -> bool {
+         && hid.input_report_bits(FIBER0D_VOICE_STATUS_REPORT) == Some(8)
+ }
+ 
++/// Wide variant of the same `0416:0300` map (`CMZDB30_B304_1601_R01_11588`): the four vendor
++/// reports are declared at 255 bytes (`95 FF 75 08`, i.e. 2040 bits) while every notification
++/// on the air is 20 bytes, so the byte-exact structure check above cannot match and the Report
++/// Map hash differs from every known build. Keyed on the vendor report ids and a Consumer
++/// Control collection instead of exact sizes; the 3rd audio fragment of this build also carries
++/// a running counter in its tail instead of echoing the frame sequence.
++pub fn has_fiber0d_wide_report_structure(report_map: &[u8]) -> bool {
++    let Ok(hid) = HidReports::parse(report_map) else {
++        return false;
++    };
++    let wide = |rid: u8| matches!(hid.input_report_bits(rid), Some(bits) if bits > 20 * 8);
++    hid.has_ids
++        && hid.collections.contains(&(12, 1))
++        && wide(FIBER0D_VOICE_KEY_REPORT)
++        && wide(FIBER0D_VOICE_COMMAND_REPORT)
++        && wide(FIBER0D_VOICE_STATUS_REPORT)
++        && wide(FIBER0D_VOICE_FRAME_REPORT)
++}
++
+ fn is_fiber0d_software_revision(firmware: &str) -> bool {
+     let fw = firmware.trim();
+     // Firmware Revision String (0x2A26) only reports "BLE5.0", whereas Software Revision
+@@ -268,6 +292,7 @@ pub fn is_verified_fiber0d(firmware: &str, report_map: &[u8]) -> bool {
+     let hash = sha256_hex(report_map);
+     FIBER0D_KNOWN_REPORT_MAP_SHA256S.contains(&hash.as_str())
+         || has_fiber0d_report_structure(report_map)
++        || has_fiber0d_wide_report_structure(report_map)
+ }
+ 
+ /// Pad a USB `0416:0602` vendor command prefix to a 64-byte interrupt OUT frame.
+@@ -612,9 +637,19 @@ struct Fiber0dFragments {
      sequence: Option<u16>,
      previous: Option<u16>,
      errors: u32,
@@ -56,7 +68,7 @@ index 3297bf1..44ee11c 100644
      fn feed(&mut self, packet: &[u8]) -> Option<[u8; 40]> {
          if packet.len() != 20 {
              self.parts.clear();
-@@ -665,7 +689,7 @@ impl Fiber0dFragments {
+@@ -665,7 +700,7 @@ impl Fiber0dFragments {
          let third = self.parts[2];
          self.parts.clear();
  
@@ -65,11 +77,11 @@ index 3297bf1..44ee11c 100644
              self.errors += 1;
              return None;
          }
-@@ -712,11 +736,16 @@ impl Fiber0dSession {
+@@ -712,11 +747,16 @@ impl Fiber0dSession {
              return Err(ProtocolError::UnverifiedFiber0d);
          }
          let hid = HidReports::parse(report_map)?;
-+        let lenient_tail = sha256_hex(report_map) == FIBER0D_WIDE_REPORT_MAP_SHA256;
++        let lenient_tail = has_fiber0d_wide_report_structure(report_map);
          Ok(Self {
              hid,
              use_remote_mic,
@@ -83,7 +95,7 @@ index 3297bf1..44ee11c 100644
              active: false,
              ending: false,
              toggle_mode: false,
-@@ -879,7 +908,7 @@ impl Fiber0dSession {
+@@ -879,7 +919,7 @@ impl Fiber0dSession {
          };
          let mut voice_key_up = false;
          for (code, down) in &decoded {
@@ -92,7 +104,7 @@ index 3297bf1..44ee11c 100644
                  voice_key_up |= self.voice_key_held && !*down;
                  self.voice_key_held = *down;
              }
-@@ -888,7 +917,7 @@ impl Fiber0dSession {
+@@ -888,7 +928,7 @@ impl Fiber0dSession {
              .into_iter()
              .filter(|(code, _)| {
                  (code.starts_with("hid:7:") || code.starts_with("hid:12:"))
@@ -101,7 +113,7 @@ index 3297bf1..44ee11c 100644
              })
              .collect();
          // A held take kept past the firmware timeout ends when the key really comes up.
-@@ -1615,6 +1644,39 @@ mod round1_voice_toggle_tests {
+@@ -1615,6 +1655,87 @@ mod round1_voice_toggle_tests {
          0x29, 0xFF, 0x81, 0x00, 0xC0,
      ];
  
@@ -136,6 +148,54 @@ index 3297bf1..44ee11c 100644
 +        assert!(strict.feed(&second).is_none());
 +        assert!(strict.feed(&third).is_none());
 +        assert_eq!(strict.errors, 1);
++    }
++
++    /// The real `0416:0300` / `CMZDB30_B304_1601_R01_11588` Report Map (224 bytes, read from the
++    /// remote's `0x1812` HID service): all four vendor reports are declared at 255 bytes
++    /// (`95 FF 75 08`) while every notification on the air is 20 bytes, so the byte-exact
++    /// structure check rejects the map and its hash is in no known list. The wide structural
++    /// check has to carry this device, otherwise `protocol=None` and the remote-mic option stays
++    /// greyed out.
++    #[test]
++    fn fiber0d_wide_map_is_recognized_from_cmzdb30_report_map() {
++        let map: [u8; 224] = [
++            0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x85, 0x01, 0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7,
++            0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x95, 0x01, 0x75, 0x08,
++            0x81, 0x01, 0x95, 0x05, 0x75, 0x01, 0x05, 0x08, 0x19, 0x01, 0x29, 0x05, 0x91, 0x02,
++            0x95, 0x01, 0x75, 0x03, 0x91, 0x01, 0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x25, 0xFF,
++            0x05, 0x07, 0x19, 0x00, 0x29, 0xFF, 0x81, 0x00, 0xC0, 0x05, 0x01, 0x09, 0x02, 0xA1,
++            0x01, 0x85, 0x02, 0x09, 0x01, 0xA1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15,
++            0x00, 0x25, 0x01, 0x95, 0x03, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x05, 0x81,
++            0x01, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75,
++            0x08, 0x95, 0x03, 0x81, 0x06, 0xC0, 0xC0, 0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0x85,
++            0x03, 0x19, 0x00, 0x2A, 0x9C, 0x02, 0x15, 0x00, 0x26, 0x9C, 0x02, 0x95, 0x01, 0x75,
++            0x10, 0x81, 0x00, 0xC0, 0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0x85, 0xFC, 0x95, 0xFF,
++            0x75, 0x08, 0x15, 0x00, 0x26, 0xFF, 0x00, 0x81, 0x00, 0xC0, 0x05, 0x0C, 0x09, 0x01,
++            0xA1, 0x01, 0x85, 0xFB, 0x95, 0xFF, 0x75, 0x08, 0x15, 0x00, 0x26, 0xFF, 0x00, 0x81,
++            0x00, 0xC0, 0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0x85, 0xF9, 0x95, 0xFF, 0x75, 0x08,
++            0x15, 0x00, 0x26, 0xFF, 0x00, 0x81, 0x00, 0xC0, 0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01,
++            0x85, 0xF8, 0x95, 0xFF, 0x75, 0x08, 0x15, 0x00, 0x26, 0xFF, 0x00, 0x81, 0x00, 0xC0,
++        ];
++        let firmware = "CMZDB30_B304_1601_R01_11588";
++
++        // The 20-byte-layout check and the known-hash list both miss this firmware.
++        assert!(!has_fiber0d_report_structure(&map));
++        assert!(!FIBER0D_KNOWN_REPORT_MAP_SHA256S.contains(&sha256_hex(&map).as_str()));
++
++        assert!(has_fiber0d_wide_report_structure(&map));
++        assert!(is_verified_fiber0d(firmware, &map));
++        assert_eq!(
++            select_ble_voice_protocol(&BleVoiceFingerprint {
++                firmware: firmware.to_string(),
++                report_map: map.to_vec(),
++                atv_voice_service: false,
++                notifying_non_input_reports: BTreeSet::new(),
++            }),
++            Some(VoiceProtocolId::Fiber0d)
++        );
++        // A wide map gets the lenient reassembler, so the counter tail does not drop frames.
++        let session = Fiber0dSession::new(firmware, &map, true).expect("wide map is accepted");
++        assert_eq!(session.fragment_errors(), 0);
 +    }
 +
      /// 2026-11-30, Windows, dongle `0A12:0001`: the remote sent `82 03 00` 20.8 s into a take

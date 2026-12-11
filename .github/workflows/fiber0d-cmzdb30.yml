@@ -36,10 +36,13 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
-      - name: Apply FIBER0D CMZDB30 patch
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Apply FIBER0D CMZDB30 patch (v2 + v3 tail)
         run: |
           git apply --verbose --whitespace=nowarn ci/fiber0d-cmzdb30.patch
-          git apply --verbose --whitespace=nowarn ci/fiber0d-cmzdb30-tail.patch
+          python3 ci/apply_tail.py
           grep -q "fresh_fragments" v1/crates/core/src/protocols.rs
           git --no-pager diff --stat
       - uses: dtolnay/rust-toolchain@stable
@@ -59,10 +62,8 @@ jobs:
         if: steps.fiber0d.outcome == 'failure'
         working-directory: v1
         run: |
-          echo "=== tail -40 ===" | sed "s/^/::error title=head::/"
-          tail -40 fiber0d.log | sed "s/^/::error title=fiber0d-tail::/" || true
           echo "=== markers ===" | sed "s/^/::error title=head::/"
-          grep -n -E "FAILED|^failures|panicked|error(\[E[0-9]+\])?:|test result" fiber0d.log | tail -30 | sed "s/^/::error title=fiber0d-hit::/" || true
+          grep -n -E "FAILED|^failures|panicked|error(\[E[0-9]+\])?:|test result" fiber0d.log | tail -20 | sed "s/^/::error title=fiber0d::/" || true
           exit 0
 
       - name: cargo test (all core)
@@ -77,8 +78,7 @@ jobs:
         if: steps.allcore.outcome == 'failure'
         working-directory: v1
         run: |
-          tail -40 allcore.log | sed "s/^/::error title=allcore-tail::/" || true
-          grep -n -E "FAILED|^failures|panicked|test result" allcore.log | tail -30 | sed "s/^/::error title=allcore-hit::/" || true
+          grep -n -E "FAILED|^failures|panicked|test result" allcore.log | tail -20 | sed "s/^/::error title=allcore::/" || true
           exit 0
 
       - name: Fail if fiber0d suite failed
@@ -97,12 +97,15 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
-      - name: Apply FIBER0D CMZDB30 patch
+      - name: Apply FIBER0D CMZDB30 patch (v2 + v3 tail)
         shell: bash
         run: |
           git apply --verbose --whitespace=nowarn ci/fiber0d-cmzdb30.patch
-          git apply --verbose --whitespace=nowarn ci/fiber0d-cmzdb30-tail.patch
+          python ci/apply_tail.py
           grep -q "fresh_fragments" v1/crates/core/src/protocols.rs
           git --no-pager diff --stat
 
@@ -138,7 +141,7 @@ jobs:
           cp "v1/apps/desktop/src-tauri/target/release/10RemoteHub.exe" dist-out/
           mkdir -p dist-out/bundle-nsis
           cp v1/apps/desktop/src-tauri/target/release/bundle/nsis/*.exe dist-out/bundle-nsis/ || true
-          cp ci/fiber0d-cmzdb30.patch ci/fiber0d-cmzdb30-tail.patch dist-out/
+          cp ci/fiber0d-cmzdb30.patch ci/apply_tail.py dist-out/
           git --no-pager diff > dist-out/APPLIED-CHANGES.diff
           cd dist-out && 7z a ../RemoteHub-cmzdb30-unsigned.zip .
 

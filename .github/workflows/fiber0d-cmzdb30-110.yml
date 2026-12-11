@@ -1,0 +1,201 @@
+name: fiber0d-cmzdb30-110
+
+# Verifies the FIBER0D Issue #20 fix on top of the released 10RemoteHub 1.1.0 and publishes a
+# test installer. The branch this workflow lives on is only a carrier for the patch: both jobs
+# check out upstream at BASE_SHA, so the result always describes upstream + patch, never a
+# locally drifted tree.
+
+on:
+  push:
+    branches: [fiber0d/cmzdb30-1.1.0]
+    paths:
+      - "ci/**"
+      - ".github/workflows/**"
+  workflow_dispatch:
+
+env:
+  UPSTREAM: yizhixiaoheigou/10RemoteHub
+  FORK: mrhuzi/10RemoteHub
+  PATCH_BRANCH: fiber0d/cmzdb30-1.1.0
+  PATCH_FILE: ci/fiber0d-cmzdb30-1.1.0.patch
+  BASE_SHA: f5c1720859f01b44cbfeab5214d1bdf53c7af7e9
+  # sha256 of v1/crates/core/src/protocols.rs after the patch; proves the built tree is exactly
+  # the patch that was verified and delivered, not a drifted transcription.
+  PATCHED_SHA: 17bec95f9da5f6c198b5c00d611ca703021a8ab99f3128e35fea2280aac37206
+  # `nine_key_lookup_matches_python_golden_vectors_on_real_dictionary` still points at the pre-1.1
+  # `<repo>/desktop/remotehub/assets/` dictionary path, which 1.1.0 moved to
+  # `v1/apps/desktop/src-tauri/resources/`. It fails identically on unpatched upstream.
+  SKIP_ASSET_TEST: "nine_key_lookup_matches_python_golden_vectors_on_real_dictionary"
+
+jobs:
+  baseline:
+    name: baseline (upstream 1.1.0, unpatched)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ env.BASE_SHA }}
+          path: src
+      - name: Show what upstream ships for Issue #20
+        working-directory: src
+        run: |
+          grep -n "FIBER0D_WIDE_REPORT_MAP_SHA256\|fn has_fiber0d_wide_report_structure" v1/crates/core/src/protocols.rs || true
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src/v1 -> target
+          key: baseline-110
+      - name: cargo test (all core, unpatched)
+        working-directory: src/v1
+        run: cargo test -p remotehub-core -- --skip "$SKIP_ASSET_TEST"
+
+  patched:
+    name: patched core (linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ env.FORK }}
+          ref: ${{ env.PATCH_BRANCH }}
+          path: fork
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ env.BASE_SHA }}
+          path: src
+
+      - name: Apply Issue #20 fix to 1.1.0
+        run: |
+          git -C src apply --verbose --whitespace=nowarn --ignore-whitespace "../fork/$PATCH_FILE"
+          grep -q "has_fiber0d_wide_report_structure" src/v1/crates/core/src/protocols.rs
+          test "$(sha256sum src/v1/crates/core/src/protocols.rs | cut -d' ' -f1)" = "$PATCHED_SHA" \
+            || { echo "::error title=patch::patched protocols.rs does not match the delivered patch"; exit 1; }
+          git -C src --no-pager diff --stat
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src/v1 -> target
+
+      - name: cargo test (fiber0d + issue #20)
+        id: fiber0d
+        working-directory: src/v1
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cargo test -p remotehub-core --lib -- fiber0d 2>&1 | tee fiber0d.log
+
+      - name: Dump fiber0d log
+        if: steps.fiber0d.outcome == 'failure'
+        working-directory: src/v1
+        run: |
+          grep -n -E "FAILED|^failures|panicked|error(\[E[0-9]+\])?:|test result" fiber0d.log | tail -30 | sed "s/^/::error title=fiber0d::/" || true
+          exit 0
+
+      - name: cargo test (all core)
+        id: allcore
+        working-directory: src/v1
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cargo test -p remotehub-core -- --skip "$SKIP_ASSET_TEST" 2>&1 | tee allcore.log
+
+      - name: Dump all-core log
+        if: steps.allcore.outcome == 'failure'
+        working-directory: src/v1
+        run: |
+          grep -n -E "FAILED|^failures|panicked|test result" allcore.log | tail -30 | sed "s/^/::error title=allcore::/" || true
+          exit 0
+
+      - name: Fail if fiber0d suite failed
+        if: steps.fiber0d.outcome == 'failure'
+        run: exit 1
+
+      - name: Fail if all-core failed
+        if: steps.allcore.outcome == 'failure'
+        run: exit 1
+
+  windows:
+    name: windows build (tauri)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ env.FORK }}
+          ref: ${{ env.PATCH_BRANCH }}
+          path: fork
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ env.BASE_SHA }}
+          path: src
+
+      - name: Apply Issue #20 fix to 1.1.0
+        shell: bash
+        run: |
+          git -C src apply --verbose --whitespace=nowarn --ignore-whitespace "../fork/$PATCH_FILE"
+          grep -q "has_fiber0d_wide_report_structure" src/v1/crates/core/src/protocols.rs
+          test "$(sha256sum src/v1/crates/core/src/protocols.rs | cut -d' ' -f1)" = "$PATCHED_SHA" \
+            || { echo "::error title=patch::patched protocols.rs does not match the delivered patch"; exit 1; }
+          git -C src --no-pager diff --stat
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: src/v1/apps/desktop/pnpm-lock.yaml
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src/v1/apps/desktop/src-tauri -> target
+
+      - name: Install frontend deps
+        working-directory: src/v1/apps/desktop
+        run: pnpm install
+
+      - name: Build desktop app (NSIS)
+        working-directory: src/v1/apps/desktop
+        run: pnpm tauri build --bundles nsis
+
+      - name: Collect + zip
+        shell: bash
+        run: |
+          set -e
+          mkdir -p dist-out/bundle-nsis
+          cp "src/v1/apps/desktop/src-tauri/target/release/10RemoteHub.exe" dist-out/
+          cp src/v1/apps/desktop/src-tauri/target/release/bundle/nsis/*.exe dist-out/bundle-nsis/ || true
+          cp "fork/$PATCH_FILE" dist-out/
+          git -C src --no-pager diff > dist-out/APPLIED-CHANGES.diff
+          cd dist-out && 7z a ../RemoteHub-1.1.0-cmzdb30-unsigned.zip .
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RemoteHub-1.1.0-cmzdb30-unsigned
+          path: RemoteHub-1.1.0-cmzdb30-unsigned.zip
+          if-no-files-found: error
+
+      - name: Publish release asset
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: cmzdb30-110-build-${{ github.run_number }}
+          name: "10RemoteHub 1.1.0 + cmzdb30 build #${{ github.run_number }}"
+          prerelease: true
+          body: |
+            上游 10RemoteHub 1.1.0（f5c1720）+ Issue #20 修正补丁的测试构建。
+            修正：`FIBER0D_WIDE_REPORT_MAP_SHA256` 由十六进制文本哈希改为 224 字节真实哈希，
+            并新增 255 字节宽报告结构判定，使 `CMZDB30_B304_1601_R01_11588` 能通过准入。
+            未签名，仅供本机测试。
+          files: RemoteHub-1.1.0-cmzdb30-unsigned.zip

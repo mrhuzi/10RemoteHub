@@ -8,10 +8,10 @@
 //!   and cleanly shuts down runtime collectors so upgrade overwrite never hits locked files.
 
 use remotehub_core::updater::{
-    BUNDLED_UPDATE_PUBLIC_KEY_PEM, DEFAULT_UPDATE_FEED_URL, MAX_INSTALLER_BYTES,
-    MAX_MANIFEST_BYTES, ReleaseInfo, UpdatePreferences, current_platform_target, github_download_sources,
-    is_newer_version,
-    parse_release_manifest, parse_sha256sums_for_asset, sanitize_asset_filename,
+    BUNDLED_UPDATE_PUBLIC_KEY_PEM, DEFAULT_UPDATE_FEED_URL, GITHUB_DOWNLOAD_MIRRORS,
+    MAX_INSTALLER_BYTES, MAX_MANIFEST_BYTES, ReleaseInfo, UpdatePreferences,
+    current_platform_target, default_update_feed_sources, github_download_sources,
+    is_newer_version, parse_release_manifest, parse_sha256sums_for_asset, sanitize_asset_filename,
     validate_update_url, verify_rsa_sha256_signature,
 };
 use serde::{Deserialize, Serialize};
@@ -102,19 +102,42 @@ fn build_http_client(current_version: &str, timeout_secs: u64) -> Result<reqwest
         .map_err(|e| format!("初始化网络客户端失败：{e}"))
 }
 
-/// 直连 GitHub 只等 10 秒响应，不通就依次换代下载线路（每条等 30 秒）。返回第一条成功响应。
+fn is_unexpected_html_content_type(content_type: Option<&str>) -> bool {
+    let Some(ct) = content_type else {
+        return false;
+    };
+    let lower = ct.to_ascii_lowercase();
+    lower.contains("text/html") || lower.contains("application/xhtml")
+}
+
+fn response_is_unexpected_html(resp: &reqwest::Response) -> bool {
+    let ct = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok());
+    is_unexpected_html_content_type(ct)
+}
+
+/// 按优先级尝试所有下载线路（官方包：官网 Cloudflare → GitHub 直连 → 公益代下载线路）：
+/// 官网和直连各最多等 10 秒响应，不通、404 或返回 SPA 网页（尚未同步）立刻顺延；公益镜像每条等 30 秒。
 async fn send_via_mirrors(client: &reqwest::Client, url: &str) -> Result<reqwest::Response, String> {
     let mut last = String::from("超时");
-    for (i, src) in github_download_sources(url).iter().enumerate() {
-        let wait = Duration::from_secs(if i == 0 { 10 } else { 30 });
-        match tokio::time::timeout(wait, client.get(src).send()).await {
-            Ok(Ok(resp)) if resp.status().is_success() => return Ok(resp),
+    for src in github_download_sources(url) {
+        let is_relay = GITHUB_DOWNLOAD_MIRRORS.iter().any(|m| src.starts_with(m));
+        let wait = Duration::from_secs(if is_relay { 30 } else { 10 });
+        match tokio::time::timeout(wait, client.get(&src).send()).await {
+            Ok(Ok(resp)) if resp.status().is_success() && !response_is_unexpected_html(&resp) => {
+                return Ok(resp)
+            }
+            Ok(Ok(resp)) if resp.status().is_success() => {
+                last = "线路返回网页而非更新文件（可能尚未同步）".to_string();
+            }
             Ok(Ok(resp)) => last = format!("HTTP {}", resp.status().as_u16()),
             Ok(Err(e)) => last = e.to_string(),
             Err(_) => last = "超时".to_string(),
         }
     }
-    Err(format!("直连和备用线路都没下载成功：{last}"))
+    Err(format!("官网、直连和备用线路都没下载成功：{last}"))
 }
 
 fn hex_digest(digest: &[u8]) -> String {
@@ -168,27 +191,23 @@ pub async fn fetch_update_check(
     .await
 }
 
-pub async fn fetch_update_check_with_key(
-    current_version: &str,
-    prefs: &UpdatePreferences,
-    override_feed_url: Option<&str>,
+async fn fetch_single_feed_with_key(
+    client: &reqwest::Client,
+    feed_url: &str,
+    platform_target: &str,
     allow_loopback_http: bool,
     public_key_pem: &str,
-) -> Result<UpdateCheckResult, String> {
-    let raw_feed = override_feed_url
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| prefs.effective_feed_url());
-    let feed_url = validate_update_url(raw_feed, allow_loopback_http).map_err(|e| e.to_string())?;
-    let platform_target = current_platform_target().to_string();
-
-    let client = build_http_client(current_version, 20)?;
-    let resp = client
-        .get(&feed_url)
-        .header("Accept", "application/vnd.github+json, application/json")
-        .send()
-        .await
-        .map_err(|e| format!("无法连接更新源，请检查网络或配置镜像地址：{e}"))?;
+) -> Result<ReleaseInfo, String> {
+    let resp = tokio::time::timeout(
+        Duration::from_secs(12),
+        client
+            .get(feed_url)
+            .header("Accept", "application/vnd.github+json, application/json")
+            .send(),
+    )
+    .await
+    .map_err(|_| "连接更新源超时".to_string())?
+    .map_err(|e| format!("无法连接更新源，请检查网络或配置镜像地址：{e}"))?;
 
     if !resp.status().is_success() {
         let code = resp.status().as_u16();
@@ -200,23 +219,25 @@ pub async fn fetch_update_check_with_key(
         }
         return Err(format!("检查更新失败（HTTP {code}）"));
     }
+    if response_is_unexpected_html(&resp) {
+        return Err("更新源返回网页而非更新清单（可能尚未同步）".to_string());
+    }
 
     let bytes = read_response_bytes_limited(resp, MAX_MANIFEST_BYTES, "更新清单").await?;
     let body = String::from_utf8(bytes.clone())
         .map_err(|_| "更新清单不是有效的 UTF-8 JSON".to_string())?;
 
-    let mut release = parse_release_manifest(&body, &platform_target, allow_loopback_http)
+    let mut release = parse_release_manifest(&body, platform_target, allow_loopback_http)
         .map_err(|e| e.to_string())?;
 
     // Verify cryptographic publisher identity (RSA-PKCS#1 v1.5 SHA-256):
     // - GitHub Releases: clear any unsigned inline notes hash, verify `SHA256SUMS.sig` over exact
     //   `SHA256SUMS` bytes, and ONLY accept the asset hash when it appears inside that signed file!
-    // - Custom `latest.json`: verify `{feed_url}.sig` over exact `latest.json` bytes (parity with V0.3.2).
+    // - Custom / official-site `latest.json`: verify `{feed_url}.sig` over exact `latest.json` bytes.
     if let Some(sums_url) = release.checksums_url.clone() {
-        // Never allow an unsigned release-notes hash to be treated as publisher-verified.
         release.expected_sha256 = None;
         release.signature_verified = false;
-        if let Ok(sums_resp) = send_via_mirrors(&client, &sums_url).await {
+        if let Ok(sums_resp) = send_via_mirrors(client, &sums_url).await {
             if sums_resp.status().is_success() {
                 if let Ok(sums_bytes) =
                     read_response_bytes_limited(sums_resp, MAX_CHECKSUMS_BYTES, "校验清单").await
@@ -225,7 +246,7 @@ pub async fn fetch_update_check_with_key(
                         .ok()
                         .and_then(|t| parse_sha256sums_for_asset(t, &release.asset_name));
                     if let Some(sig_url) = release.signature_url.clone() {
-                        if let Ok(sig_resp) = send_via_mirrors(&client, &sig_url).await {
+                        if let Ok(sig_resp) = send_via_mirrors(client, &sig_url).await {
                             if sig_resp.status().is_success() {
                                 let sig_bytes = read_response_bytes_limited(
                                     sig_resp,
@@ -250,7 +271,7 @@ pub async fn fetch_update_check_with_key(
             }
         }
     } else {
-        let sig_url = build_detached_sig_url(&feed_url);
+        let sig_url = build_detached_sig_url(feed_url);
         if let Ok(sig_resp) = client.get(&sig_url).send().await {
             if sig_resp.status().is_success() {
                 let sig_bytes = read_response_bytes_limited(
@@ -266,6 +287,52 @@ pub async fn fetch_update_check_with_key(
         }
     }
 
+    Ok(release)
+}
+
+pub async fn fetch_update_check_with_key(
+    current_version: &str,
+    prefs: &UpdatePreferences,
+    override_feed_url: Option<&str>,
+    allow_loopback_http: bool,
+    public_key_pem: &str,
+) -> Result<UpdateCheckResult, String> {
+    let raw_feed = override_feed_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| prefs.effective_feed_url());
+    let feed_url = validate_update_url(raw_feed, allow_loopback_http).map_err(|e| e.to_string())?;
+    let platform_target = current_platform_target().to_string();
+
+    let client = build_http_client(current_version, 20)?;
+    let candidates = default_update_feed_sources(&feed_url);
+    let mut last_err = String::new();
+    let mut resolved: Option<(String, ReleaseInfo)> = None;
+    for candidate in &candidates {
+        match fetch_single_feed_with_key(
+            &client,
+            candidate,
+            &platform_target,
+            allow_loopback_http,
+            public_key_pem,
+        )
+        .await
+        {
+            Ok(rel) => {
+                resolved = Some((candidate.clone(), rel));
+                break;
+            }
+            Err(e) => {
+                // 签名校验失败属于安全拦截，绝不静默切换其他源绕过。
+                if e.contains("数字签名") || e.contains("签名") {
+                    return Err(e);
+                }
+                last_err = e;
+            }
+        }
+    }
+    let (used_feed, release) = resolved.ok_or(last_err)?;
+
     let available =
         is_newer_version(current_version, &release.version).map_err(|e| e.to_string())?;
     let skipped = available
@@ -280,7 +347,7 @@ pub async fn fetch_update_check_with_key(
         platform_target,
         available,
         skipped,
-        feed_url,
+        feed_url: used_feed,
         release: Some(release),
     })
 }
@@ -1461,5 +1528,14 @@ cQIDAQAB
         assert!(!tmp.join(&filename).exists(), "final file must not exist after cancel");
         assert!(!tmp.join(format!("{filename}.part")).exists(), ".part must be removed");
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn unexpected_html_content_type_rejected_for_mirror_fallback() {
+        assert!(is_unexpected_html_content_type(Some("text/html; charset=utf-8")));
+        assert!(is_unexpected_html_content_type(Some("application/xhtml+xml")));
+        assert!(!is_unexpected_html_content_type(Some("application/octet-stream")));
+        assert!(!is_unexpected_html_content_type(Some("text/plain; charset=utf-8")));
+        assert!(!is_unexpected_html_content_type(None));
     }
 }

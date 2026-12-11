@@ -14,7 +14,145 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$PkgVersion = "1.0.0"
+function Get-PeImportedDlls {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ExePath
+    )
+
+    if (-not (Test-Path -LiteralPath $ExePath)) {
+        throw "PE file not found for import audit: $ExePath"
+    }
+
+    $bytes = [System.IO.File]::ReadAllBytes($ExePath)
+    if ($bytes.Length -lt 0x40 -or [System.BitConverter]::ToUInt16($bytes, 0) -ne 0x5A4D) {
+        throw "Not a valid MZ/PE executable: $ExePath"
+    }
+
+    $peOffset = [int][System.BitConverter]::ToUInt32($bytes, 0x3C)
+    if ($peOffset -lt 0 -or ($peOffset + 24) -gt $bytes.Length -or [System.BitConverter]::ToUInt32($bytes, $peOffset) -ne 0x00004550) {
+        throw "Invalid PE header signature: $ExePath"
+    }
+
+    $numSections = [int][System.BitConverter]::ToUInt16($bytes, $peOffset + 6)
+    $optHeaderSize = [int][System.BitConverter]::ToUInt16($bytes, $peOffset + 20)
+    $optOffset = $peOffset + 24
+    $magic = [System.BitConverter]::ToUInt16($bytes, $optOffset)
+
+    if ($magic -eq 0x020B) {
+        $dataDirOffset = $optOffset + 112
+    } elseif ($magic -eq 0x010B) {
+        $dataDirOffset = $optOffset + 96
+    } else {
+        throw ("Unsupported PE optional header magic 0x{0:X4}: {1}" -f $magic, $ExePath)
+    }
+
+    $numRvaAndSizes = [int][System.BitConverter]::ToUInt32($bytes, $dataDirOffset - 4)
+    $secOffset = $optOffset + $optHeaderSize
+    $sections = New-Object 'System.Collections.Generic.List[hashtable]'
+    for ($i = 0; $i -lt $numSections; $i++) {
+        $entry = $secOffset + ($i * 40)
+        $vs = [uint64][System.BitConverter]::ToUInt32($bytes, $entry + 8)
+        $va = [uint64][System.BitConverter]::ToUInt32($bytes, $entry + 12)
+        $rs = [uint64][System.BitConverter]::ToUInt32($bytes, $entry + 16)
+        $rp = [uint64][System.BitConverter]::ToUInt32($bytes, $entry + 20)
+        $span = if ($vs -gt $rs) { $vs } else { $rs }
+        $sections.Add(@{ Va = $va; Span = $span; RawPtr = $rp })
+    }
+
+    $rvaToOffset = {
+        param([uint64]$Rva)
+        foreach ($sec in $sections) {
+            if ($Rva -ge $sec.Va -and $Rva -lt ($sec.Va + $sec.Span)) {
+                $candidate = $sec.RawPtr + ($Rva - $sec.Va)
+                if ($candidate -lt [uint64]$bytes.Length) {
+                    return [int]$candidate
+                }
+            }
+        }
+        return -1
+    }
+
+    $readAsciiZ = {
+        param([int]$Offset)
+        $end = $Offset
+        while ($end -lt $bytes.Length -and $bytes[$end] -ne 0) {
+            $end++
+        }
+        return [System.Text.Encoding]::ASCII.GetString($bytes, $Offset, $end - $Offset)
+    }
+
+    $dlls = New-Object 'System.Collections.Generic.List[string]'
+
+    # Standard Import Directory (DataDirectory[1])
+    if ($numRvaAndSizes -gt 1) {
+        $impRva = [uint64][System.BitConverter]::ToUInt32($bytes, $dataDirOffset + 8)
+        if ($impRva -ne 0) {
+            $descOff = & $rvaToOffset $impRva
+            while ($descOff -ge 0 -and ($descOff + 20) -le $bytes.Length) {
+                $origFirst = [System.BitConverter]::ToUInt32($bytes, $descOff)
+                $nameRva = [uint64][System.BitConverter]::ToUInt32($bytes, $descOff + 12)
+                $firstThunk = [System.BitConverter]::ToUInt32($bytes, $descOff + 16)
+                if ($origFirst -eq 0 -and $nameRva -eq 0 -and $firstThunk -eq 0) {
+                    break
+                }
+                if ($nameRva -ne 0) {
+                    $nameOff = & $rvaToOffset $nameRva
+                    if ($nameOff -ge 0) {
+                        $dlls.Add((& $readAsciiZ $nameOff))
+                    }
+                }
+                $descOff += 20
+            }
+        }
+    }
+
+    # Delay-Load Import Directory (DataDirectory[13])
+    if ($numRvaAndSizes -gt 13) {
+        $delayImpRva = [uint64][System.BitConverter]::ToUInt32($bytes, $dataDirOffset + 104)
+        if ($delayImpRva -ne 0) {
+            $descOff = & $rvaToOffset $delayImpRva
+            while ($descOff -ge 0 -and ($descOff + 32) -le $bytes.Length) {
+                $attrs = [System.BitConverter]::ToUInt32($bytes, $descOff)
+                $nameRva = [uint64][System.BitConverter]::ToUInt32($bytes, $descOff + 4)
+                if ($nameRva -eq 0) {
+                    break
+                }
+                if (($attrs -band 1) -ne 0) {
+                    $nameOff = & $rvaToOffset $nameRva
+                    if ($nameOff -ge 0) {
+                        $dlls.Add((& $readAsciiZ $nameOff))
+                    }
+                }
+                $descOff += 32
+            }
+        }
+    }
+
+    return $dlls.ToArray()
+}
+
+function Assert-NoDynamicVcRuntimeImports {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ExePath
+    )
+
+    $imports = [string[]]@(Get-PeImportedDlls -ExePath $ExePath)
+    if ($imports.Count -lt 3) {
+        throw ("PE import audit found too few imported DLLs ({0}; unexpected parse result): {1}" -f $imports.Count, $ExePath)
+    }
+
+    $forbiddenPattern = '^(vcruntime|msvcp|msvcr|concrt|vccorlib|vcomp)\d+.*\.dll$'
+    $forbidden = @($imports | Where-Object { $_ -imatch $forbiddenPattern } | Sort-Object -Unique)
+    if ($forbidden.Count -gt 0) {
+        throw ("Binary dynamically imports MSVC redistributable DLL(s) [{0}]: {1}. Clean Windows machines without VC++ Redistributable will fail with missing DLL errors." -f ($forbidden -join ", "), $ExePath)
+    }
+
+    Write-Host ("==> Verified static VC runtime (0 dynamic VCRUNTIME/MSVCP imports, {0} system DLL imports): {1}" -f $imports.Count, (Split-Path -Leaf $ExePath))
+}
+
+$PkgVersion = "1.1.0"
 $VbCableUrl = "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack45.zip"
 $VbCableExpectedSha256 = "b950e39f01af1d04ea623c8f6d8eb9b6ea5c477c637295fabf20631c85116bfb"
 
@@ -28,6 +166,7 @@ New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
 # Remap local build paths out of release binaries for privacy hygiene (CARGO_ENCODED_RUSTFLAGS supports spaces in paths).
 Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+Remove-Item Env:STATIC_VCRUNTIME -ErrorAction SilentlyContinue
 $env:CARGO_ENCODED_RUSTFLAGS = (@(
     "--remap-path-prefix=$env:USERPROFILE=/home",
     "--remap-path-prefix=$V1Dir=/src"
@@ -51,6 +190,8 @@ $VbCableStageDir = Join-Path $WinBinsDir "vbcable"
 New-Item -ItemType Directory -Force -Path $VbCableStageDir | Out-Null
 Copy-Item -Force (Join-Path $V1Dir "target\release\10RemoteHubDriverService.exe") (Join-Path $WinBinsDir "10RemoteHubDriverService.exe")
 Copy-Item -Force (Join-Path $V1Dir "target\release\10remotehub-cli.exe") (Join-Path $WinBinsDir "10remotehub-cli.exe")
+Assert-NoDynamicVcRuntimeImports -ExePath (Join-Path $WinBinsDir "10RemoteHubDriverService.exe")
+Assert-NoDynamicVcRuntimeImports -ExePath (Join-Path $WinBinsDir "10remotehub-cli.exe")
 
 $StagedVbCableZip = Join-Path $VbCableStageDir "VBCABLE_Driver_Pack45.zip"
 if ($VbCableZip -and (Test-Path $VbCableZip)) {
@@ -105,6 +246,9 @@ try {
     Remove-Item -Force -ErrorAction SilentlyContinue $OverridePath
 }
 
+$MainExe = Join-Path $DesktopDir "src-tauri\target\release\10RemoteHub.exe"
+Assert-NoDynamicVcRuntimeImports -ExePath $MainExe
+
 $NsisDir = Join-Path $DesktopDir "src-tauri\target\release\bundle\nsis"
 $Exe = Get-ChildItem -Path $NsisDir -Filter "*-setup.exe" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
 if (-not $Exe) {
@@ -115,7 +259,7 @@ $FinalExe = Join-Path $OutDir "10RemoteHub-$PkgVersion-win-x64-Setup.exe"
 Copy-Item -Force $Exe.FullName $FinalExe
 
 Write-Host "==> Running smoke tests..."
-& (Join-Path $DesktopDir "src-tauri\target\release\10RemoteHub.exe") --smoke
+& $MainExe --smoke
 if ($LASTEXITCODE -ne 0) { throw "10RemoteHub.exe --smoke failed" }
 & (Join-Path $WinBinsDir "10RemoteHubDriverService.exe") --smoke
 if ($LASTEXITCODE -ne 0) { throw "10RemoteHubDriverService.exe --smoke failed" }

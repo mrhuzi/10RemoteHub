@@ -932,6 +932,26 @@ export async function setVoiceHudEnabled(enabled: boolean): Promise<void> {
   }
 }
 
+export async function setReleaseWebviewOnClose(enabled: boolean): Promise<void> {
+  if (isTauriRuntime()) {
+    await tauriInvoke<void>("set_release_webview_on_close", { enabled });
+  }
+}
+
+export async function releaseWebviewMemory(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return await tauriInvoke<boolean>("release_webview_memory");
+}
+
+export async function takePendingNavigate(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await tauriInvoke<string | null>("take_pending_navigate");
+  } catch {
+    return null;
+  }
+}
+
 export async function setOnboardingCompleted(completed: boolean): Promise<void> {
   try {
     await tauriInvoke<void>("set_onboarding_completed", { completed });

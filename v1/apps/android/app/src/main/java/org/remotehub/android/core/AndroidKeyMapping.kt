@@ -30,7 +30,7 @@ enum class AndroidKeyAction(val id: String, val label: String, val shortLabel: S
     TAP_CENTER("tap_center", "单击屏幕中心（播停）", "点屏", "刷屏与触控"),
     CLICK_UI_ELEMENT("click_ui_element", "点击界面按钮（自动认控件）", "点按钮", "刷屏与触控"),
     TAP_POINT("tap_point", "点击屏幕指定位置", "定点", "刷屏与触控"),
-    HOLD_POINT("hold_point", "按住屏幕指定位置（如豆包语音）", "按住", "刷屏与触控"),
+    HOLD_POINT("hold_point", "按住屏幕指定位置（倍速/语音）", "按住", "刷屏与触控"),
     BOX_NAV_TOGGLE("box_nav_toggle", "开关框选导航（方向键跳格子）", "框选", "刷屏与触控"),
     CURSOR_TOGGLE("cursor_toggle", "开关虚拟鼠标（光标模式）", "鼠标", "刷屏与触控"),
 
@@ -81,6 +81,143 @@ data class AndroidMacroStep(
     val delayMs: Int = 180,
 )
 
+/**
+ * Per-action swipe distance (percentage of screen height/width) and inertia-suppression mode for
+ * [AndroidKeyAction.SCROLL_UP], [AndroidKeyAction.SCROLL_DOWN], [AndroidKeyAction.SWIPE_LEFT],
+ * and [AndroidKeyAction.SWIPE_RIGHT].
+ *
+ * Encoded compactly in [AndroidActionSpec.param]:
+ * - `""` -> action default (`44%` vertical / `60%` horizontal, fast fling)
+ * - `"50"` -> `50%`, fast fling
+ * - `"50,steady"` -> `50%`, inertia-free steady drag (pauses briefly before lifting finger)
+ */
+data class AndroidSwipeConfig(
+    val distancePercent: Int,
+    val noInertia: Boolean = false,
+) {
+    fun encode(action: AndroidKeyAction): String {
+        val clamped = distancePercent.coerceIn(MIN_PERCENT, MAX_PERCENT)
+        val def = defaultPercent(action)
+        if (clamped == def && !noInertia) return ""
+        return if (noInertia) "$clamped,steady" else "$clamped"
+    }
+
+    fun isCustom(action: AndroidKeyAction): Boolean =
+        distancePercent.coerceIn(MIN_PERCENT, MAX_PERCENT) != defaultPercent(action) || noInertia
+
+    companion object {
+        const val MIN_PERCENT = 15
+        const val MAX_PERCENT = 75
+        const val DEFAULT_VERTICAL_PERCENT = 44
+        const val DEFAULT_HORIZONTAL_PERCENT = 60
+
+        fun isSwipeAction(action: AndroidKeyAction): Boolean =
+            action == AndroidKeyAction.SCROLL_UP ||
+                action == AndroidKeyAction.SCROLL_DOWN ||
+                action == AndroidKeyAction.SWIPE_LEFT ||
+                action == AndroidKeyAction.SWIPE_RIGHT
+
+        fun isVertical(action: AndroidKeyAction): Boolean =
+            action == AndroidKeyAction.SCROLL_UP || action == AndroidKeyAction.SCROLL_DOWN
+
+        fun defaultPercent(action: AndroidKeyAction): Int =
+            if (isVertical(action)) DEFAULT_VERTICAL_PERCENT else DEFAULT_HORIZONTAL_PERCENT
+
+        fun parse(action: AndroidKeyAction, param: String): AndroidSwipeConfig {
+            val def = defaultPercent(action)
+            if (param.isBlank()) return AndroidSwipeConfig(def, noInertia = false)
+            val tokens = param.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+            var pct = def
+            var steady = false
+            for (tok in tokens) {
+                val lower = tok.lowercase()
+                when {
+                    lower == "steady" || lower == "no_inertia" || lower == "1" && tokens.size > 1 -> steady = true
+                    lower == "fast" || lower == "fling" -> steady = false
+                    lower.startsWith("pct=") -> {
+                        lower.removePrefix("pct=").toIntOrNull()?.let { pct = it }
+                    }
+                    lower.startsWith("steady=") -> {
+                        val v = lower.removePrefix("steady=")
+                        steady = v == "1" || v == "true"
+                    }
+                    else -> {
+                        lower.removeSuffix("%").toIntOrNull()?.let { pct = it }
+                    }
+                }
+            }
+            return AndroidSwipeConfig(
+                distancePercent = pct.coerceIn(MIN_PERCENT, MAX_PERCENT),
+                noInertia = steady,
+            )
+        }
+    }
+}
+
+/** Pure geometry & stroke-timing calculator for customizable Android accessibility swipes. */
+object AndroidSwipeGeometry {
+    const val FAST_SWIPE_DURATION_MS = 220L
+    const val STEADY_SETTLE_DURATION_MS = 110L
+
+    private const val VERTICAL_ANCHOR_FRAC = 0.56f
+    private const val VERTICAL_MIN_FRAC = 0.14f
+    private const val VERTICAL_MAX_FRAC = 0.88f
+    private const val HORIZONTAL_MIN_FRAC = 0.12f
+    private const val HORIZONTAL_MAX_FRAC = 0.88f
+
+    data class SwipeTrack(val startPx: Float, val endPx: Float)
+
+    data class SwipeTiming(
+        val moveDurationMs: Long,
+        /** Non-zero on API 26+ when `noInertia=true`: brief 1 px settle segment before lifting. */
+        val settleDurationMs: Long,
+    )
+
+    fun verticalTrack(screenHeight: Int, distancePercent: Int, up: Boolean): SwipeTrack {
+        val h = screenHeight.coerceAtLeast(1).toFloat()
+        val span = (distancePercent.coerceIn(AndroidSwipeConfig.MIN_PERCENT, AndroidSwipeConfig.MAX_PERCENT) / 100f)
+            .coerceAtMost(VERTICAL_MAX_FRAC - VERTICAL_MIN_FRAC)
+        val half = span / 2f
+        // Anchor slightly below exact screen center (0.56) so both full-screen video feeds and
+        // bottom-anchored sheets (e.g. Douyin comments occupying ~0.32..0.90) stay safely inside.
+        var topFrac = (VERTICAL_ANCHOR_FRAC - half).coerceAtLeast(VERTICAL_MIN_FRAC)
+        val bottomFrac = (topFrac + span).coerceAtMost(VERTICAL_MAX_FRAC)
+        topFrac = (bottomFrac - span).coerceAtLeast(VERTICAL_MIN_FRAC)
+        val startFrac = if (up) topFrac else bottomFrac
+        val endFrac = if (up) bottomFrac else topFrac
+        return SwipeTrack(startPx = h * startFrac, endPx = h * endFrac)
+    }
+
+    fun horizontalTrack(screenWidth: Int, distancePercent: Int, toLeft: Boolean): SwipeTrack {
+        val w = screenWidth.coerceAtLeast(1).toFloat()
+        val span = (distancePercent.coerceIn(AndroidSwipeConfig.MIN_PERCENT, AndroidSwipeConfig.MAX_PERCENT) / 100f)
+            .coerceAtMost(HORIZONTAL_MAX_FRAC - HORIZONTAL_MIN_FRAC)
+        val half = span / 2f
+        var leftFrac = (0.50f - half).coerceAtLeast(HORIZONTAL_MIN_FRAC)
+        val rightFrac = (leftFrac + span).coerceAtMost(HORIZONTAL_MAX_FRAC)
+        leftFrac = (rightFrac - span).coerceAtLeast(HORIZONTAL_MIN_FRAC)
+        val startFrac = if (toLeft) rightFrac else leftFrac
+        val endFrac = if (toLeft) leftFrac else rightFrac
+        return SwipeTrack(startPx = w * startFrac, endPx = w * endFrac)
+    }
+
+    fun timing(distancePercent: Int, noInertia: Boolean, apiLevel: Int): SwipeTiming {
+        if (!noInertia) {
+            return SwipeTiming(moveDurationMs = FAST_SWIPE_DURATION_MS, settleDurationMs = 0L)
+        }
+        val clamped = distancePercent.coerceIn(AndroidSwipeConfig.MIN_PERCENT, AndroidSwipeConfig.MAX_PERCENT)
+        return if (apiLevel >= 26) {
+            val moveMs = (260L + (clamped - AndroidSwipeConfig.MIN_PERCENT) * 2L).coerceIn(260L, 380L)
+            SwipeTiming(moveDurationMs = moveMs, settleDurationMs = STEADY_SETTLE_DURATION_MS)
+        } else {
+            // Android 7.0/7.1 (API 24-25) lacks continuable strokes; slow down the drag so the
+            // release velocity stays low and minimizes fling coasting.
+            val moveMs = (480L + (clamped - AndroidSwipeConfig.MIN_PERCENT) * 3L).coerceIn(480L, 660L)
+            SwipeTiming(moveDurationMs = moveMs, settleDurationMs = 0L)
+        }
+    }
+}
+
 data class AndroidActionSpec(
     val action: AndroidKeyAction = AndroidKeyAction.NONE,
     /** Primary payload: packageName, file URI, URL, fixed text, "x,y" normalized point, or JSON macro steps. */
@@ -95,6 +232,18 @@ data class AndroidActionSpec(
     fun summaryText(): String = when (action) {
         AndroidKeyAction.NONE -> "已拦截（未设动作）"
         AndroidKeyAction.PASSTHROUGH -> "放行原按键"
+        AndroidKeyAction.SCROLL_DOWN,
+        AndroidKeyAction.SCROLL_UP,
+        AndroidKeyAction.SWIPE_LEFT,
+        AndroidKeyAction.SWIPE_RIGHT -> {
+            if (param.isBlank()) {
+                action.label
+            } else {
+                val cfg = AndroidSwipeConfig.parse(action, param)
+                val mode = if (cfg.noInertia) "（稳滑）" else ""
+                "${action.shortLabel} ${cfg.distancePercent}%$mode"
+            }
+        }
         AndroidKeyAction.LAUNCH_APP -> "打开 ${paramLabel.ifBlank { param.ifBlank { "应用" } }}"
         AndroidKeyAction.OPEN_FILE -> "打开 ${paramLabel.ifBlank { "文件" }}"
         AndroidKeyAction.OPEN_URL -> "网页 ${paramLabel.ifBlank { param.take(20) }}"
@@ -103,7 +252,10 @@ data class AndroidActionSpec(
             UiElementSelector.fromJsonOrNull(param)?.friendlySummaryLabel() ?: "点击界面按钮"
         }
         AndroidKeyAction.TAP_POINT -> "点击屏幕 (${param.ifBlank { "0.50,0.50" }})"
-        AndroidKeyAction.HOLD_POINT -> "按住 ${paramLabel.ifBlank { param.ifBlank { "0.50,0.93" } }}"
+        AndroidKeyAction.HOLD_POINT -> {
+            val prefix = if (sendEnter) "按/停 " else "按住 "
+            prefix + paramLabel.ifBlank { param.ifBlank { "0.90,0.50" } }
+        }
         AndroidKeyAction.BOX_NAV_TOGGLE -> "开关框选导航"
         AndroidKeyAction.CURSOR_TOGGLE -> "开关虚拟鼠标"
         AndroidKeyAction.HUD_TOGGLE -> "开关按键速查浮层"
@@ -113,6 +265,58 @@ data class AndroidActionSpec(
             "动作链（${count} 步）"
         }
         else -> action.label
+    }
+}
+
+data class AndroidHoldPointPreset(
+    val label: String,
+    val param: String,
+    val toggleMode: Boolean,
+)
+
+/**
+ * Policy & presets for `HOLD_POINT` (Issue #23: Douyin / video 2x edge-hold + Doubao voice hold).
+ *
+ * - Physical hold-and-release (`SINGLE` + `sendEnter == false`): holds screen point while the
+ *   remote button stays physically down; exclusively owns the button because raw down/up edges
+ *   control press/release directly.
+ * - Toggle-hold (`sendEnter == true`, or ANY `DOUBLE` / `LONG_PRESS` slot): triggers continuous
+ *   hold at the chosen screen coordinate and keeps holding until the user presses the key again,
+ *   coexisting cleanly with the button's other gesture slots.
+ */
+object AndroidHoldPointPolicy {
+    val PRESET_RIGHT_EDGE_2X = AndroidHoldPointPreset("右边缘2倍速", "0.90,0.50", toggleMode = true)
+    val PRESET_LEFT_EDGE_2X = AndroidHoldPointPreset("左边缘2倍速", "0.10,0.50", toggleMode = true)
+    val PRESET_DOUBAO_VOICE = AndroidHoldPointPreset("豆包九键空格", "0.50,0.93", toggleMode = false)
+
+    val ALL_PRESETS: List<AndroidHoldPointPreset> = listOf(
+        PRESET_RIGHT_EDGE_2X,
+        PRESET_LEFT_EDGE_2X,
+        PRESET_DOUBAO_VOICE,
+    )
+
+    fun isPhysicalSingleHold(singleSpec: AndroidActionSpec): Boolean =
+        singleSpec.action == AndroidKeyAction.HOLD_POINT && !singleSpec.sendEnter
+
+    fun usesToggleHold(slot: AndroidGestureSlot, spec: AndroidActionSpec): Boolean =
+        spec.action == AndroidKeyAction.HOLD_POINT &&
+            (slot != AndroidGestureSlot.SINGLE || spec.sendEnter)
+
+    fun defaultSpecForSlot(slot: AndroidGestureSlot): AndroidActionSpec {
+        val preset = if (slot == AndroidGestureSlot.SINGLE) PRESET_DOUBAO_VOICE else PRESET_RIGHT_EDGE_2X
+        return AndroidActionSpec(
+            action = AndroidKeyAction.HOLD_POINT,
+            param = preset.param,
+            paramLabel = preset.label,
+            sendEnter = preset.toggleMode,
+        )
+    }
+
+    fun parseNormalizedPoint(param: String, defaultX: Float = 0.90f, defaultY: Float = 0.50f): Pair<Float, Float> {
+        val parts = param.split(",")
+        val nx = (parts.getOrNull(0)?.trim()?.toFloatOrNull() ?: defaultX).coerceIn(0.02f, 0.98f)
+        val ny = (parts.getOrNull(1)?.trim()?.toFloatOrNull() ?: defaultY).coerceIn(0.02f, 0.98f)
+        return nx to ny
     }
 }
 

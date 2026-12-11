@@ -10,7 +10,7 @@ Naming convention: Remotes, receivers, and dongles are referred to by ID (`VID:P
 
 | Category | Name | How to Recognize It | Verified Test Units |
 |---|---|---|---|
-| 1 | **2.4G Receiver Remote** | Ships with a dedicated USB 2.4G receiver plugged into the computer | `0416:0602`: Carrier set-top box 2.4G voice remote (both `XFDAG01_B` and `XFDA400_B` receiver batches) |
+| 1 | **2.4G Receiver Remote** | Ships with a dedicated USB 2.4G receiver plugged into the computer | `0416:0602`: Carrier set-top box 2.4G voice remote (both `XFDAG01_B` and `XFDA400_B` receiver batches); `0416:0601` (`XFDA200_A` / `XFRB303`, pending live hardware verification) |
 | 2 | **Standard Bluetooth Remote** | Air mice and standard Bluetooth keyboards; the OS sees every key after pairing | `620A:0407`: Bluetooth air mouse (OS name "M5 keyboard"), no microphone |
 | 3 | **Partially-Read Bluetooth Remote** | Pairs in system Bluetooth, but the OS receives only some keys (e.g., D-pad works while Back/Volume do not, or only the Voice key responds) | `18D1:9450`: Google Remote (OS name "Chromecast Remote") |
 | 4 | **USB Bluetooth Dongle Direct Remote** | Built-in Bluetooth cannot pair, the OS rejects the HID service, or audio drops heavily; requires an external USB Bluetooth dongle directly controlled by the app | `0416:0300`: Carrier BLE set-top box voice remote (`FIBER0D` and `CMIOT0B_B304` firmware); `2717:32B8`: Xiaomi Universal Remote (OS name "MI RC") |
@@ -44,7 +44,7 @@ Whether a remote's built-in microphone works depends only on whether the app rec
 
 | Voice Protocol | Remote(s) | Audio Path |
 |---|---|---|
-| Proprietary USB (`usb-0416-0602`) | `0416:0602` | USB receiver (macOS Capture Helper / Windows WinUSB Interface 3) |
+| Proprietary USB (`usb-0416-0602`) | `0416:0602`, `0416:0601` | USB receiver (macOS Capture Helper / Windows WinUSB Interface 3; `0416:0601` binds WinUSB on Interface 3 only while keeping ordinary keys on system HID; its BLE mode exposes no notify/audio characteristics) |
 | `FIBER0D` (G.722.1) | `0416:0300` | External USB Bluetooth dongle |
 | `ATV Voice` (IMA-ADPCM) | `18D1:9450` | Built-in Bluetooth (macOS needs Bluetooth permission; Windows routes via Key Helper) |
 | HID mSBC | `2717:32B8` | External USB Bluetooth dongle |
@@ -59,6 +59,7 @@ All entries marked ✅ have been verified end-to-end on physical hardware (key l
 | Remote | Cat. | macOS | Windows | Android | Notes |
 |---|---|---|---|---|---|
 | `0416:0602` | 1 | ✅ | ✅ | ✅ | Verified on both `XFDAG01_B` and `XFDA400_B` batches (macOS `XFDA400_B` implicit streaming + long-hold fixed in `1.0.0-alpha.59`); Android USB OTG exclusive takeover verified across 27 keys + T9 nine-key input |
+| `0416:0601` | 1 | Pending | Pending | Pending | Community-contributed `XFDA200_A` / `XFRB303` 2.4G voice remote: shares G.722.1 audio decoding with `0416:0602` (bit-exact MD5 match on 139 real frames), binds Windows WinUSB on `MI_03` only while keeping `MI_00/01/02/04` on system HID; BLE side has no notify/audio channel so voice requires the 2.4G USB receiver; awaiting live plug-in verification |
 | `620A:0407` | 2 | ✅ | — | ✅ | No microphone; D-pad duplicate-code issue fixed (`374f592`); verified on Android 16 (Xiaomi 14) on 2026-12-09 across 10 keys and 1.25 s automatic encrypted wakeup reconnect after 16-min deep sleep across BLE RPA rotation |
 | `18D1:9450` | 3 | ✅ | ✅ | ✅ | On Windows, relies on automatic virtual-mic unmute guard; Android non-root Bluetooth pairing verified across 13 keys (including vendor scanCodes). For compatible `0x011B` units, **Hold to Talk** is recommended on desktop, and because its clone firmware only uses directed wakeup advertising without resolving rotated BLE RPAs, sleeping >15 min on non-root Android requires re-pairing in System Bluetooth (app keybindings remain preserved; original `0x0110` or Category 1/2 remotes are recommended for daily Android use). Original `0x0110` / firmware `26.2` verified on macOS on 2026-12-08: 14 ordinary keys learned and remote-mic speech recognized. Its ordinary keys arrive through system HID directly; alpha.60 prevents Lock and other OS actions during learning. Voice uses the existing ATV Voice v1.0 / 16 kHz ADPCM / 160-byte frames without protocol changes. This exact hardware batch has not been retested on Windows or Android |
 | `0416:0300` | 4 | ✅ | ✅ | Unsupported | 27 keys + `FIBER0D` speech-to-text verified on Windows (including firmware `XFRSD806_B304_1301_R01_11477` confirmed on `1.0.0-alpha.61` on 2026-12-08); Android does not support external BLE HCI dongles (Category 4) |

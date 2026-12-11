@@ -26,6 +26,7 @@ import android.view.inputmethod.InputMethodManager
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import android.view.InputDevice
 import android.view.KeyEvent
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
@@ -39,12 +40,23 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.remotehub.android.asr.AsrConfig
 import org.remotehub.android.asr.OpenAiCompatibleAsrEngine
 import org.remotehub.android.asr.VoiceAsrEngine
+import org.remotehub.android.phoneremote.AndroidPhoneRemoteHost
+import org.remotehub.android.phoneremote.PhoneRemoteServer
+import org.remotehub.android.phoneremote.PhoneRemoteStatus
+import org.remotehub.android.phoneremote.PhoneRemoteWs
+import org.remotehub.android.phoneremote.boolVal
+import org.remotehub.android.phoneremote.intVal
+import org.remotehub.android.phoneremote.objVal
+import org.remotehub.android.phoneremote.str
 import org.remotehub.android.root.RootEvdevBridge
+import org.remotehub.android.service.BootCompletedReceiver
 import org.remotehub.android.service.RemoteAccessibilityService
 import org.remotehub.android.service.RemoteImeService
+import org.remotehub.android.service.RemoteKeepAliveService
 import org.remotehub.android.transport.BleGattBridge
 import org.remotehub.android.transport.UsbOtgBridge
 import java.io.ByteArrayOutputStream
@@ -239,6 +251,7 @@ data class AndroidSessionUiState(
     val notificationsEnabled: Boolean = true,
     val imeEnabled: Boolean = false,
     val remappingEnabled: Boolean = true,
+    val autoStartOnBoot: Boolean = false,
     val probeMode: Boolean = false,
     val probeKeyName: String = "",
     val probeKeyAtMs: Long = 0L,
@@ -260,6 +273,11 @@ data class AndroidSessionUiState(
     /** 0 = 慢, 1 = 标准, 2 = 快 */
     val cursorSpeedLevel: Int = 1,
     val nineKeyActive: Boolean = false,
+    val phoneRemoteStatus: PhoneRemoteStatus = PhoneRemoteStatus(),
+    val deviceFormMode: DeviceFormMode = DeviceFormMode.AUTO,
+    val autoDetectedTv: Boolean = false,
+    val needsDeviceRoleSetup: Boolean = false,
+    val isTvMode: Boolean = false,
 ) {
     val activeRemote: AndroidRemoteProfile?
         get() = remotes.firstOrNull { it.id == activeRemoteId } ?: remotes.firstOrNull()
@@ -309,7 +327,7 @@ class RemoteSessionController(
          * or vendor strings always displays a crisp, friendly Chinese name.
          */
         internal fun sanitizeUsbProductName(raw: String?, vendorId: Int, productId: Int): String {
-            if (vendorId == UsbOtgBridge.VENDOR_0416 && productId == UsbOtgBridge.PRODUCT_0602) {
+            if (UsbOtgBridge.isUsb0416Receiver(vendorId, productId)) {
                 return "2.4G USB 遥控器接收器"
             }
             val cleaned = raw?.trim().orEmpty()
@@ -418,8 +436,14 @@ class RemoteSessionController(
     private val doubleTapFired = mutableSetOf<String>()
     private val awaitingSecondTap = mutableSetOf<String>()
     private val holdReleaseSwallowUp = mutableSetOf<String>()
+    private var activeToggleHoldBindingId: String? = null
 
     private val asrLock = Any()
+    private val backupLock = Any()
+    private val webLearnLock = Any()
+    @Volatile private var webLearnActive: Boolean = false
+    @Volatile private var webLearnSeq: Long = 0L
+    @Volatile private var webLastKey: Map<String, Any?>? = null
     private val bindingStore = runCatching { AndroidKeyBindingStore(context.applicationContext) }.getOrNull()
     private val activeConfigStore: AsrConfigStore = configStore ?: AndroidKeystoreAsrConfigStore(context)
     private var asrConfig: AsrConfig = runCatching { activeConfigStore.load() }.getOrDefault(AsrConfig())
@@ -430,6 +454,10 @@ class RemoteSessionController(
         val loadedRemotes = bindingStore?.loadRemotes() ?: emptyList()
         val savedActiveId = bindingStore?.loadActiveRemoteId()
         val resolvedActive = loadedRemotes.firstOrNull { it.id == savedActiveId } ?: loadedRemotes.firstOrNull()
+        val detectedTv = isTelevisionDevice(context.applicationContext)
+        val savedFormMode = loadDeviceFormMode(context.applicationContext)
+        val confirmed = hasConfirmedDeviceFormMode(context.applicationContext)
+        val resolvedTv = resolveIsTvModeFlag(savedFormMode, detectedTv)
         MutableStateFlow(
             AndroidSessionUiState(
                 asrApiBaseUrl = asrConfig.apiBaseUrl,
@@ -438,6 +466,7 @@ class RemoteSessionController(
                 nativeCoreReady = NativeBridge.nativeLoaded,
                 accessibilityEnabled = RemoteAccessibilityService.instance != null,
                 remappingEnabled = bindingStore?.loadRemappingEnabled() ?: true,
+                autoStartOnBoot = BootCompletedReceiver.isAutoStartOnBootEnabled(context.applicationContext),
                 remotes = loadedRemotes,
                 activeRemoteId = resolvedActive?.id,
                 bindings = resolvedActive?.bindings ?: emptyList(),
@@ -445,10 +474,69 @@ class RemoteSessionController(
                 boxNavModeActive = RemoteAccessibilityService.boxNavModeActive,
                 cursorSpeedLevel = bindingStore?.loadCursorSpeedLevel() ?: 1,
                 nineKeyActive = RemoteAccessibilityService.nineKeyActive,
+                deviceFormMode = savedFormMode,
+                autoDetectedTv = detectedTv,
+                needsDeviceRoleSetup = !confirmed && loadedRemotes.isEmpty(),
+                isTvMode = resolvedTv,
             )
         )
     }
     val uiState: StateFlow<AndroidSessionUiState> = _uiState.asStateFlow()
+
+    private val phoneRemoteHost = AndroidPhoneRemoteHost(
+        context = context.applicationContext,
+        asrEngineProvider = { activeAsrEngine },
+        isAsrConfigured = { synchronized(asrLock) { asrConfig.apiBaseUrl.isNotBlank() } },
+        isTvModeProvider = { _uiState.value.isTvMode },
+        onToggleHud = { toggleHudFromUi(); true },
+        onExportConfigBackup = { exportBackupJson() },
+        onImportConfigBackup = { rawJson, replace ->
+            importBackupJson(
+                rawJson = rawJson,
+                mode = if (replace) BackupImportMode.REPLACE else BackupImportMode.MERGE,
+            )
+        },
+        onConfigStatusSummary = { configStatusForWeb() },
+        onSelectRemoteById = { remoteId ->
+            val exists = _uiState.value.remotes.any { it.id == remoteId }
+            if (exists) selectRemote(remoteId)
+            exists
+        },
+        onSetRemappingEnabled = { enabled ->
+            setRemappingEnabled(enabled)
+            true
+        },
+        onSetAutoStartOnBoot = { enabled ->
+            setAutoStartOnBoot(enabled)
+            true
+        },
+        onWebEnableAccessibilityViaLocalAdb = { enableAccessibilityViaLocalAdbSync() },
+        onWebRemotesDetail = { webRemotesDetailForWeb() },
+        onRemotePhotoBytes = { remoteId -> readRemotePhotoBytesForWeb(remoteId) },
+        onWebCreateRemote = { name, transport, deviceName, deviceAddress ->
+            webCreateRemote(name, transport, deviceName, deviceAddress)
+        },
+        onWebRenameRemote = { remoteId, name -> webRenameRemote(remoteId, name) },
+        onWebDeleteRemote = { remoteId -> webDeleteRemote(remoteId) },
+        onWebUploadRemotePhoto = { remoteId, b64, mime -> webUploadRemotePhoto(remoteId, b64, mime) },
+        onWebStartKeyLearn = { startWebKeyLearn() },
+        onWebStopKeyLearn = { stopWebKeyLearn() },
+        onWebPollKeyLearn = { pollWebKeyLearn() },
+        onWebSaveBinding = { remoteId, bindingMap -> webSaveBinding(remoteId, bindingMap) },
+        onWebDeleteBinding = { remoteId, bindingId -> webDeleteBinding(remoteId, bindingId) },
+        onWebSaveAppLayer = { remoteId, pkg, appName, enabled -> webSaveAppLayer(remoteId, pkg, appName, enabled) },
+        onWebDeleteAppLayer = { remoteId, layerId -> webDeleteAppLayer(remoteId, layerId) },
+        onWebSaveLayerOverride = { remoteId, layerId, bindingId, slotId, specMap ->
+            webSaveLayerOverride(remoteId, layerId, bindingId, slotId, specMap)
+        },
+    )
+    private val phoneRemoteServer = PhoneRemoteServer(
+        host = phoneRemoteHost,
+        initialToken = runCatching { phoneRemoteHost.loadOrCreateToken() }.getOrNull(),
+        onStatusChanged = { st ->
+            _uiState.update { it.copy(phoneRemoteStatus = st) }
+        },
+    )
 
     private val bleBridge = BleGattBridge(
         context = context.applicationContext,
@@ -520,17 +608,25 @@ class RemoteSessionController(
         syncAccessibilityIntercept()
         refreshSystemStates()
         refreshInstalledApps()
+        _uiState.update { it.copy(phoneRemoteStatus = phoneRemoteServer.status()) }
+        val shouldStartLan = runCatching {
+            if (phoneRemoteHost.hasExplicitAutoStartPref()) {
+                phoneRemoteHost.isAutoStartEnabled()
+            } else {
+                _uiState.value.isTvMode
+            }
+        }.getOrDefault(false)
+        if (shouldStartLan) {
+            setPhoneRemoteEnabled(true)
+        }
         runCatching {
             val filter = IntentFilter(usbPermissionAction)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                context.applicationContext.registerReceiver(
-                    usbPermissionReceiver,
-                    filter,
-                    Context.RECEIVER_NOT_EXPORTED,
-                )
-            } else {
-                context.applicationContext.registerReceiver(usbPermissionReceiver, filter)
-            }
+            ContextCompat.registerReceiver(
+                context.applicationContext,
+                usbPermissionReceiver,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
             usbReceiverRegistered = true
         }
     }
@@ -704,11 +800,16 @@ class RemoteSessionController(
 
     fun refreshUsbDetection() {
         val mgr = usbManager ?: return
-        val target = mgr.deviceList.values.firstOrNull {
-            it.vendorId == UsbOtgBridge.VENDOR_0416 && it.productId == UsbOtgBridge.PRODUCT_0602
-        } ?: mgr.deviceList.values.firstOrNull { d ->
-            (0 until d.interfaceCount).any { d.getInterface(it).interfaceClass == UsbConstants.USB_CLASS_HID }
+        val hidDevices = mgr.deviceList.values.filter { d ->
+            UsbOtgBridge.isUsb0416Receiver(d.vendorId, d.productId) ||
+                (0 until d.interfaceCount).any { d.getInterface(it).interfaceClass == UsbConstants.USB_CLASS_HID }
         }
+        RemoteAccessibilityService.connectedUsbVidPids = hidDevices
+            .map { RemoteAccessibilityService.usbVidPidKey(it.vendorId, it.productId) }
+            .toSet()
+        val target = hidDevices.firstOrNull {
+            UsbOtgBridge.isUsb0416Receiver(it.vendorId, it.productId)
+        } ?: hidDevices.firstOrNull()
         val label = target?.let { d ->
             sanitizeUsbProductName(d.productName, d.vendorId, d.productId)
         }.orEmpty()
@@ -984,7 +1085,20 @@ class RemoteSessionController(
         val scanCode = event.scanCode
         if (keyCode == KeyEvent.KEYCODE_POWER) return false
         if (keyCode == KeyEvent.KEYCODE_UNKNOWN && scanCode <= 0) return false
-        val isExternal = (event.device?.isExternal == true) ||
+        val dev = event.device
+        val externalByApi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            dev?.isExternal == true
+        } else {
+            RemoteAccessibilityService.isVerifiedExternalRemote(
+                apiLevel = Build.VERSION.SDK_INT,
+                isExternal = false,
+                isVirtual = dev?.isVirtual ?: false,
+                deviceId = event.deviceId,
+                deviceName = dev?.name,
+                connectedRemoteName = _uiState.value.connectedDeviceName,
+            )
+        }
+        val isExternal = externalByApi ||
             (keyCode != KeyEvent.KEYCODE_BACK && keyCode != KeyEvent.KEYCODE_VOLUME_UP && keyCode != KeyEvent.KEYCODE_VOLUME_DOWN)
         val st = _uiState.value
         val inLearnOrProbe = st.probeMode || st.learningMode || st.photoLearningMode
@@ -998,6 +1112,11 @@ class RemoteSessionController(
                 )
             }
             return true
+        }
+        // On Android TV, never swallow D-pad / OK / Back while our own UI is in foreground
+        // outside learning mode so users can always navigate settings with the TV remote.
+        if (isTelevisionDevice(context) && isTvUiNavigationKey(keyCode)) {
+            return false
         }
         // Outside learning mode, highlight AND swallow any learned external remote key while inside the app
         val trig = AndroidKeyCatalog.makeTrigger(keyCode, scanCode)
@@ -1024,6 +1143,18 @@ class RemoteSessionController(
     private fun handleLearnedPhysicalKey(keyCode: Int, scanCode: Int, trigger: String) {
         val st = _uiState.value
         val friendly = AndroidKeyCatalog.friendlyKeyName(keyCode, scanCode, trigger)
+        if (webLearnActive) {
+            synchronized(webLearnLock) {
+                webLearnSeq += 1L
+                webLastKey = linkedMapOf(
+                    "keyCode" to keyCode,
+                    "scanCode" to scanCode,
+                    "trigger" to trigger,
+                    "keyName" to friendly,
+                    "capturedAtMs" to System.currentTimeMillis(),
+                )
+            }
+        }
         if (st.probeMode) {
             _uiState.update {
                 it.copy(
@@ -1150,9 +1281,8 @@ class RemoteSessionController(
         val layer = activeLayerForForeground(st)
 
         fun formatSlotSummary(single: AndroidActionSpec, dbl: AndroidActionSpec, lng: AndroidActionSpec): String {
-            if (single.action == AndroidKeyAction.HOLD_POINT) {
-                val tag = if (single.sendEnter) "点按开关" else "按住"
-                return "$tag·${single.paramLabel.ifBlank { "豆包语音" }}"
+            if (AndroidHoldPointPolicy.isPhysicalSingleHold(single)) {
+                return "按住·${single.paramLabel.ifBlank { "指定位置" }}"
             }
             val parts = mutableListOf<String>()
             if (single.isAssigned) parts.add("单:${single.summaryText()}")
@@ -1162,12 +1292,27 @@ class RemoteSessionController(
         }
 
         fun conciseCalloutLabel(spec: AndroidActionSpec): String = when (spec.action) {
+            AndroidKeyAction.SCROLL_UP,
+            AndroidKeyAction.SCROLL_DOWN,
+            AndroidKeyAction.SWIPE_LEFT,
+            AndroidKeyAction.SWIPE_RIGHT -> {
+                if (spec.param.isBlank()) {
+                    spec.action.shortLabel
+                } else {
+                    val cfg = AndroidSwipeConfig.parse(spec.action, spec.param)
+                    val mark = if (cfg.noInertia) "稳" else ""
+                    "${spec.action.shortLabel}${cfg.distancePercent}%$mark"
+                }
+            }
             AndroidKeyAction.LAUNCH_APP -> spec.paramLabel.ifBlank { "应用" }
             AndroidKeyAction.OPEN_FILE -> spec.paramLabel.ifBlank { "文件" }
             AndroidKeyAction.OPEN_URL -> "网页"
             AndroidKeyAction.TAP_POINT -> spec.paramLabel.ifBlank { "定点" }
             AndroidKeyAction.CLICK_UI_ELEMENT -> spec.paramLabel.ifBlank { "点按钮" }
-            AndroidKeyAction.HOLD_POINT -> spec.paramLabel.ifBlank { "豆包语音" }
+            AndroidKeyAction.HOLD_POINT -> {
+                val prefix = if (spec.sendEnter) "按/停 " else "按住 "
+                prefix + spec.paramLabel.ifBlank { "指定位置" }
+            }
             AndroidKeyAction.BOX_NAV_TOGGLE -> "框选导航"
             AndroidKeyAction.MACRO -> {
                 val steps = AndroidKeyCatalog.deserializeMacroSteps(spec.param)
@@ -1192,9 +1337,8 @@ class RemoteSessionController(
             // Build concise photo callout lines (1-3 short lines per pin, zero button-name jargon!)
             if (kb.posX != null && kb.posY != null) {
                 val lines = mutableListOf<String>()
-                if (effSingle.action == AndroidKeyAction.HOLD_POINT) {
-                    val prefix = if (effSingle.sendEnter) "按/停 " else "按住 "
-                    lines.add(prefix + conciseCalloutLabel(effSingle))
+                if (AndroidHoldPointPolicy.isPhysicalSingleHold(effSingle)) {
+                    lines.add(conciseCalloutLabel(effSingle))
                 } else {
                     if (effSingle.isAssigned) lines.add("单 ${conciseCalloutLabel(effSingle)}")
                     if (effDouble.isAssigned) lines.add("双 ${conciseCalloutLabel(effDouble)}")
@@ -1324,7 +1468,7 @@ class RemoteSessionController(
         }
         val list = mgr.deviceList.values
         val target = list.firstOrNull {
-            it.vendorId == UsbOtgBridge.VENDOR_0416 && it.productId == UsbOtgBridge.PRODUCT_0602
+            UsbOtgBridge.isUsb0416Receiver(it.vendorId, it.productId)
         } ?: list.firstOrNull { d ->
             (0 until d.interfaceCount).any { d.getInterface(it).interfaceClass == UsbConstants.USB_CLASS_HID }
         }
@@ -1684,10 +1828,22 @@ class RemoteSessionController(
         val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         when (spec.action) {
             AndroidKeyAction.NONE, AndroidKeyAction.PASSTHROUGH, AndroidKeyAction.VOICE_HOLD, AndroidKeyAction.HOLD_POINT -> Unit
-            AndroidKeyAction.SCROLL_UP -> svc?.performScroll(up = true)
-            AndroidKeyAction.SCROLL_DOWN -> svc?.performScroll(up = false)
-            AndroidKeyAction.SWIPE_LEFT -> svc?.performSwipeHorizontal(toLeft = true)
-            AndroidKeyAction.SWIPE_RIGHT -> svc?.performSwipeHorizontal(toLeft = false)
+            AndroidKeyAction.SCROLL_UP -> {
+                val cfg = AndroidSwipeConfig.parse(spec.action, spec.param)
+                svc?.performScroll(up = true, distancePercent = cfg.distancePercent, noInertia = cfg.noInertia)
+            }
+            AndroidKeyAction.SCROLL_DOWN -> {
+                val cfg = AndroidSwipeConfig.parse(spec.action, spec.param)
+                svc?.performScroll(up = false, distancePercent = cfg.distancePercent, noInertia = cfg.noInertia)
+            }
+            AndroidKeyAction.SWIPE_LEFT -> {
+                val cfg = AndroidSwipeConfig.parse(spec.action, spec.param)
+                svc?.performSwipeHorizontal(toLeft = true, distancePercent = cfg.distancePercent, noInertia = cfg.noInertia)
+            }
+            AndroidKeyAction.SWIPE_RIGHT -> {
+                val cfg = AndroidSwipeConfig.parse(spec.action, spec.param)
+                svc?.performSwipeHorizontal(toLeft = false, distancePercent = cfg.distancePercent, noInertia = cfg.noInertia)
+            }
             AndroidKeyAction.DOUBLE_TAP_LIKE -> svc?.performDoubleTapCenter()
             AndroidKeyAction.TAP_CENTER -> svc?.performTapCenter()
             AndroidKeyAction.TAP_POINT -> {
@@ -1807,9 +1963,10 @@ class RemoteSessionController(
     }
 
     private fun startToggleHoldPoint(binding: AndroidKeyBinding, spec: AndroidActionSpec) {
-        val parts = spec.param.split(",")
-        val nx = parts.getOrNull(0)?.trim()?.toFloatOrNull() ?: 0.50f
-        val ny = parts.getOrNull(1)?.trim()?.toFloatOrNull() ?: 0.92f
+        val (nx, ny) = AndroidHoldPointPolicy.parseNormalizedPoint(spec.param, defaultX = 0.90f, defaultY = 0.50f)
+        synchronized(gestureLock) {
+            activeToggleHoldBindingId = binding.id
+        }
         RemoteAccessibilityService.instance?.startHoldPoint(nx, ny)
         _uiState.update {
             it.copy(
@@ -1826,7 +1983,7 @@ class RemoteSessionController(
 
     private fun fireResolvedSpec(binding: AndroidKeyBinding, slot: AndroidGestureSlot, spec: AndroidActionSpec) {
         if (!spec.isAssigned) return
-        if (spec.action == AndroidKeyAction.HOLD_POINT && spec.sendEnter) {
+        if (AndroidHoldPointPolicy.usesToggleHold(slot, spec)) {
             startToggleHoldPoint(binding, spec)
             return
         }
@@ -1867,36 +2024,55 @@ class RemoteSessionController(
             return
         }
 
-        // Dedicated hold-point touch gesture (e.g., hold Doubao 9-key spacebar to dictate!)
-        // Supports BOTH real hold-and-release (`sendEnter == false`) AND toggle-hold (`sendEnter == true`,
-        // press once to hold, press again to release — essential for pulse-only keys like Input #426!).
-        if (singleSpec.action == AndroidKeyAction.HOLD_POINT) {
-            val svc = RemoteAccessibilityService.instance
-            val toggleMode = singleSpec.sendEnter
-            if (toggleMode) {
-                // While holding, any press releases at once and its key-up is swallowed.
-                if (svc?.isHoldingPoint() == true) {
-                    if (down) {
-                        svc.stopHoldPoint()
-                        synchronized(gestureLock) { holdReleaseSwallowUp.add(id) }
-                        _uiState.update { it.copy(statusMessage = "已松开屏幕按住手势。") }
-                    } else {
-                        synchronized(gestureLock) { holdReleaseSwallowUp.remove(id) }
-                    }
-                    return
-                }
-                if (!down && synchronized(gestureLock) { holdReleaseSwallowUp.remove(id) }) return
-                // Without inherited double/long actions start immediately; otherwise fall through to the
-                // normal single/double/long detection and let the SINGLE slot start the hold.
-                if (!doubleSpec.isAssigned && !longSpec.isAssigned) {
-                    if (down) startToggleHoldPoint(binding, singleSpec)
-                    return
-                }
-            } else {
+        val svc = RemoteAccessibilityService.instance
+        val hasToggleHoldSlot =
+            AndroidHoldPointPolicy.usesToggleHold(AndroidGestureSlot.SINGLE, singleSpec) ||
+                AndroidHoldPointPolicy.usesToggleHold(AndroidGestureSlot.DOUBLE, doubleSpec) ||
+                AndroidHoldPointPolicy.usesToggleHold(AndroidGestureSlot.LONG_PRESS, longSpec)
+
+        // Toggle-hold release (works regardless of whether hold was started via SINGLE, DOUBLE, or LONG_PRESS):
+        // pressing the holding key again releases immediately; releasing after the trigger or stop press is swallowed.
+        if (svc?.isHoldingPoint() == true) {
+            val isOwnerKey = synchronized(gestureLock) {
+                activeToggleHoldBindingId == id || (activeToggleHoldBindingId == null && hasToggleHoldSlot)
+            }
+            if (isOwnerKey) {
                 if (down) {
-                    val parts = singleSpec.param.split(",")
-                    val nx = parts.getOrNull(0)?.trim()?.toFloatOrNull() ?: 0.50f
-                    val ny = parts.getOrNull(1)?.trim()?.toFloatOrNull() ?: 0.92f
+                    svc.stopHoldPoint()
+                    synchronized(gestureLock) {
+                        activeToggleHoldBindingId = null
+                        pendingSingleJobs.remove(id)?.cancel()
+                        pendingLongJobs.remove(id)?.cancel()
+                        awaitingSecondTap.remove(id)
+                        longPressFired.remove(id)
+                        doubleTapFired.remove(id)
+                        holdReleaseSwallowUp.add(id)
+                    }
+                    _uiState.update { it.copy(statusMessage = "已松开屏幕按住手势。") }
+                    return
+                } else {
+                    val swallow = synchronized(gestureLock) {
+                        holdReleaseSwallowUp.remove(id) ||
+                            longPressFired.remove(id) ||
+                            doubleTapFired.remove(id)
+                    }
+                    if (swallow) return
+                }
+            }
+        } else {
+            synchronized(gestureLock) {
+                if (activeToggleHoldBindingId == id) activeToggleHoldBindingId = null
+            }
+        }
+        if (!down && synchronized(gestureLock) { holdReleaseSwallowUp.remove(id) }) return
+
+        // Dedicated hold-point touch gesture on SINGLE:
+        // - `sendEnter == false`: physical hold-and-release (e.g., hold Doubao 9-key spacebar to dictate).
+        // - `sendEnter == true` without double/long actions: zero-latency toggle-hold on press down.
+        if (singleSpec.action == AndroidKeyAction.HOLD_POINT) {
+            if (!singleSpec.sendEnter) {
+                if (down) {
+                    val (nx, ny) = AndroidHoldPointPolicy.parseNormalizedPoint(singleSpec.param, defaultX = 0.50f, defaultY = 0.93f)
                     svc?.startHoldPoint(nx, ny)
                     _uiState.update {
                         it.copy(
@@ -1912,6 +2088,12 @@ class RemoteSessionController(
                 } else {
                     svc?.stopHoldPoint()
                     _uiState.update { it.copy(statusMessage = "已松开屏幕按住手势。") }
+                }
+                return
+            } else if (!doubleSpec.isAssigned && !longSpec.isAssigned) {
+                if (down) {
+                    synchronized(gestureLock) { holdReleaseSwallowUp.add(id) }
+                    startToggleHoldPoint(binding, singleSpec)
                 }
                 return
             }
@@ -2131,7 +2313,772 @@ class RemoteSessionController(
         }
     }
 
+    fun setPhoneRemoteEnabled(enabled: Boolean) {
+        runCatching { phoneRemoteHost.setAutoStartEnabled(enabled) }
+        if (enabled) {
+            RemoteKeepAliveService.start(context.applicationContext)
+            val res = phoneRemoteServer.start()
+            val st = phoneRemoteServer.status()
+            _uiState.update {
+                it.copy(
+                    phoneRemoteStatus = st,
+                    statusMessage = if (res.isSuccess) {
+                        if (st.hostIp.isNotBlank()) "手机扫码遥控已开启（${st.hostIp}:${st.port}）"
+                        else "手机扫码遥控已开启，请确认本机已连上 Wi-Fi 或有线网。"
+                    } else {
+                        "启动手机扫码遥控失败：${res.exceptionOrNull()?.message ?: "端口被占用"}"
+                    },
+                )
+            }
+        } else {
+            phoneRemoteServer.stop()
+            val st = phoneRemoteServer.status()
+            _uiState.update {
+                it.copy(
+                    phoneRemoteStatus = st,
+                    statusMessage = "已关闭手机扫码遥控。",
+                )
+            }
+        }
+    }
+
+    fun regeneratePhoneRemoteToken() {
+        val next = phoneRemoteServer.regenerateToken()
+        runCatching { phoneRemoteHost.persistToken(next) }
+        _uiState.update {
+            it.copy(
+                phoneRemoteStatus = phoneRemoteServer.status(),
+                statusMessage = "已刷新配对码，原连接已断开，请重新扫码。",
+            )
+        }
+    }
+
+    fun disconnectAllPhoneRemoteClients() {
+        phoneRemoteServer.disconnectAll()
+        _uiState.update {
+            it.copy(
+                phoneRemoteStatus = phoneRemoteServer.status(),
+                statusMessage = "已断开所有已连接的手机小程序。",
+            )
+        }
+    }
+
+    fun refreshPhoneRemoteStatus() {
+        _uiState.update { it.copy(phoneRemoteStatus = phoneRemoteServer.status()) }
+    }
+
+    fun exportBackupJson(): String {
+        val st = _uiState.value
+        val snapshot = AndroidBackupSnapshot(
+            remotes = st.remotes,
+            activeRemoteId = st.activeRemoteId,
+            remappingEnabled = st.remappingEnabled,
+            cursorSpeedLevel = st.cursorSpeedLevel,
+            appVersion = phoneRemoteHost.appVersion(),
+            sourceDevice = phoneRemoteHost.deviceName(),
+            exportedAtMs = System.currentTimeMillis(),
+        )
+        return AndroidConfigBackup.encodeBackupJson(snapshot) { photoPath ->
+            AndroidConfigBackup.readPhotoForBackup(photoPath)
+        }
+    }
+
+    fun importBackupJson(
+        rawJson: String,
+        mode: BackupImportMode = BackupImportMode.MERGE,
+    ): Result<String> = synchronized(backupLock) {
+        val parsed = AndroidConfigBackup.parseBackupJson(rawJson).getOrElse { err ->
+            return Result.failure(err)
+        }
+        val prev = _uiState.value
+        val oldPhotos = prev.remotes.mapNotNull { it.photoPath }.toSet()
+        val applied = AndroidConfigBackup.applyBackup(
+            existingRemotes = prev.remotes,
+            existingActiveId = prev.activeRemoteId,
+            existingRemappingEnabled = prev.remappingEnabled,
+            existingCursorSpeedLevel = prev.cursorSpeedLevel,
+            parsed = parsed,
+            mode = mode,
+            photoWriter = { remoteId, bytes, mime ->
+                AndroidConfigBackup.writeRestoredPhoto(context.applicationContext, remoteId, bytes, mime)
+            },
+        )
+        val keptPhotos = applied.remotes.mapNotNull { it.photoPath }.toSet()
+        oldPhotos.filterNot { it in keptPhotos }.forEach { obsolete ->
+            AndroidRemotePhotoStore.deletePhotoFile(obsolete)
+        }
+        bindingStore?.saveRemappingEnabled(applied.remappingEnabled)
+        bindingStore?.saveCursorSpeedLevel(applied.cursorSpeedLevel)
+        RemoteAccessibilityService.cursorSpeedScale = cursorScaleForLevel(applied.cursorSpeedLevel)
+        persistRemotes(applied.remotes, applied.activeRemoteId)
+        val summary = applied.summaryMessage(mode, parsed.sourceDevice)
+        _uiState.update {
+            it.copy(
+                remappingEnabled = applied.remappingEnabled,
+                cursorSpeedLevel = applied.cursorSpeedLevel,
+                statusMessage = summary,
+            )
+        }
+        syncAccessibilityIntercept()
+        Result.success(summary)
+    }
+
+    fun exportBackupToUri(uri: Uri, onDone: (Result<String>) -> Unit = {}) {
+        scope.launch(Dispatchers.IO) {
+            val res = runCatching {
+                val json = exportBackupJson()
+                val bytes = json.toByteArray(Charsets.UTF_8)
+                val os = context.contentResolver.openOutputStream(uri)
+                    ?: throw IllegalStateException("无法写入所选文件")
+                os.use {
+                    it.write(bytes)
+                    it.flush()
+                }
+                val kb = (bytes.size / 1024).coerceAtLeast(1)
+                "已导出 ${_uiState.value.remotes.size} 只遥控器配置（约 ${kb} KB）"
+            }
+            val msg = res.fold(
+                onSuccess = { it },
+                onFailure = { "导出配置失败：${it.message ?: "未知错误"}" },
+            )
+            _uiState.update { it.copy(statusMessage = msg) }
+            withContext(Dispatchers.Main) { onDone(res) }
+        }
+    }
+
+    fun importBackupFromUri(
+        uri: Uri,
+        mode: BackupImportMode = BackupImportMode.MERGE,
+        onDone: (Result<String>) -> Unit = {},
+    ) {
+        scope.launch(Dispatchers.IO) {
+            val res = runCatching {
+                val input = context.contentResolver.openInputStream(uri)
+                    ?: throw IllegalStateException("无法读取所选文件")
+                val raw = input.use { stream ->
+                    val baos = java.io.ByteArrayOutputStream()
+                    val buf = ByteArray(16 * 1024)
+                    var total = 0
+                    while (true) {
+                        val n = stream.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > AndroidConfigBackup.MAX_BACKUP_BYTES) {
+                            throw IllegalArgumentException("备份文件超过 12 MB 上限")
+                        }
+                        baos.write(buf, 0, n)
+                    }
+                    String(baos.toByteArray(), Charsets.UTF_8)
+                }
+                importBackupJson(raw, mode).getOrThrow()
+            }
+            if (res.isFailure) {
+                val errMsg = "导入配置失败：${res.exceptionOrNull()?.message ?: "未知错误"}"
+                _uiState.update { it.copy(statusMessage = errMsg) }
+            }
+            withContext(Dispatchers.Main) { onDone(res) }
+        }
+    }
+
+    fun pushBackupToLanDevice(
+        rawAddress: String,
+        rawToken: String,
+        mode: BackupImportMode = BackupImportMode.MERGE,
+        onDone: (Result<String>) -> Unit = {},
+    ) {
+        scope.launch(Dispatchers.IO) {
+            val res = runCatching {
+                val target = AndroidConfigBackup.parsePushTarget(rawAddress, rawToken).getOrThrow()
+                val json = exportBackupJson()
+                AndroidConfigBackup.pushBackupOverLan(target, json, mode).getOrThrow()
+            }
+            val msg = res.fold(
+                onSuccess = { "已发送到目标设备：$it" },
+                onFailure = { "推送失败：${it.message ?: "未知错误"}" },
+            )
+            _uiState.update { it.copy(statusMessage = msg) }
+            withContext(Dispatchers.Main) { onDone(res) }
+        }
+    }
+
+    fun setAutoStartOnBoot(enabled: Boolean) {
+        BootCompletedReceiver.setAutoStartOnBootEnabled(context.applicationContext, enabled)
+        _uiState.update {
+            it.copy(
+                autoStartOnBoot = enabled,
+                statusMessage = if (enabled) {
+                    "已开启开机自动启动：电视/手机重启后将自动在后台拉起改键与扫码控服务。"
+                } else {
+                    "已关闭开机自动启动。"
+                },
+            )
+        }
+    }
+
+    fun enableAccessibilityViaLocalAdbSync(): Map<String, Any?> {
+        if (RemoteAccessibilityService.instance != null) {
+            refreshSystemStates()
+            return linkedMapOf(
+                "ok" to true,
+                "code" to "ALREADY_ENABLED",
+                "accessibilityEnabled" to true,
+                "message" to "无障碍服务已经处于开启状态，无需重复操作。",
+            )
+        }
+        val outcome = LocalAdbActivator.enableAccessibilityViaLocalAdb(
+            context = context.applicationContext,
+            fallbackLanHost = _uiState.value.phoneRemoteStatus.hostIp,
+        )
+        if (outcome.ok) {
+            val deadline = System.currentTimeMillis() + 2_200L
+            while (RemoteAccessibilityService.instance == null && System.currentTimeMillis() < deadline) {
+                runCatching { Thread.sleep(150L) }
+            }
+            refreshSystemStates()
+            syncAccessibilityIntercept()
+        }
+        val activeNow = RemoteAccessibilityService.instance != null
+        return linkedMapOf(
+            "ok" to outcome.ok,
+            "code" to outcome.code,
+            "accessibilityEnabled" to activeNow,
+            "message" to outcome.message,
+        )
+    }
+
+    fun enableAccessibilityViaLocalAdbAsync(onDone: (LocalAdbActivator.ActivationOutcome) -> Unit) {
+        scope.launch {
+            val outcome = if (RemoteAccessibilityService.instance != null) {
+                LocalAdbActivator.ActivationOutcome(
+                    ok = true,
+                    code = "ALREADY_ENABLED",
+                    message = "无障碍服务已经处于开启状态，无需重复操作。",
+                )
+            } else {
+                LocalAdbActivator.enableAccessibilityViaLocalAdb(
+                    context = context.applicationContext,
+                    fallbackLanHost = _uiState.value.phoneRemoteStatus.hostIp,
+                )
+            }
+            if (outcome.ok) {
+                val deadline = System.currentTimeMillis() + 2_200L
+                while (RemoteAccessibilityService.instance == null && System.currentTimeMillis() < deadline) {
+                    delay(150L)
+                }
+                refreshSystemStates()
+                syncAccessibilityIntercept()
+            }
+            withContext(Dispatchers.Main) {
+                onDone(outcome)
+            }
+        }
+    }
+
+    fun configStatusForWeb(): Map<String, Any?> {
+        val st = _uiState.value
+        return linkedMapOf(
+            "deviceName" to phoneRemoteHost.deviceName(),
+            "appVersion" to phoneRemoteHost.appVersion(),
+            "isTvMode" to st.isTvMode,
+            "accessibilityEnabled" to st.accessibilityEnabled,
+            "remappingEnabled" to st.remappingEnabled,
+            "autoStartOnBoot" to st.autoStartOnBoot,
+            "cursorSpeedLevel" to st.cursorSpeedLevel,
+            "activeRemoteId" to st.activeRemoteId,
+            "remotes" to st.remotes.map { r ->
+                linkedMapOf(
+                    "id" to r.id,
+                    "name" to r.name,
+                    "transport" to r.transport,
+                    "deviceName" to r.deviceName,
+                    "bindingCount" to r.bindings.size,
+                    "appLayerCount" to r.appLayers.size,
+                    "hasPhoto" to (!r.photoPath.isNullOrBlank() && java.io.File(r.photoPath).exists()),
+                )
+            },
+        )
+    }
+
+    fun setDeviceFormMode(mode: DeviceFormMode) {
+        saveDeviceFormMode(context.applicationContext, mode)
+        val detectedTv = isTelevisionDevice(context.applicationContext)
+        val nextTv = resolveIsTvModeFlag(mode, detectedTv)
+        _uiState.update {
+            it.copy(
+                deviceFormMode = mode,
+                autoDetectedTv = detectedTv,
+                needsDeviceRoleSetup = false,
+                isTvMode = nextTv,
+                statusMessage = when (mode) {
+                    DeviceFormMode.TV -> "已切换为电视 / 盒子大屏模式。"
+                    DeviceFormMode.PHONE -> "已切换为手机 / 平板模式。"
+                    DeviceFormMode.AUTO -> "已设为自动识别（当前：${if (nextTv) "电视模式" else "手机 / 平板模式"}）。"
+                },
+            )
+        }
+        if (nextTv && !phoneRemoteServer.isRunning()) {
+            setPhoneRemoteEnabled(true)
+        }
+    }
+
+    private fun specToWebMap(spec: AndroidActionSpec): Map<String, Any?> = linkedMapOf(
+        "action" to spec.action.id,
+        "param" to spec.param,
+        "paramLabel" to spec.paramLabel,
+        "sendEnter" to spec.sendEnter,
+        "summary" to spec.summaryText(),
+    )
+
+    private fun webMapToSpec(map: Map<String, Any?>?): AndroidActionSpec {
+        if (map == null) return AndroidActionSpec()
+        return AndroidActionSpec(
+            action = AndroidKeyAction.fromId(map.str("action", "none")),
+            param = map.str("param"),
+            paramLabel = map.str("paramLabel"),
+            sendEnter = map.boolVal("sendEnter", false),
+        )
+    }
+
+    private fun bindingToWebMap(b: AndroidKeyBinding): Map<String, Any?> {
+        val m = LinkedHashMap<String, Any?>()
+        m["id"] = b.id
+        m["keyCode"] = b.keyCode
+        m["scanCode"] = b.scanCode
+        m["trigger"] = b.trigger
+        m["keyName"] = b.keyName
+        m["single"] = specToWebMap(b.single)
+        m["doubleTap"] = specToWebMap(b.doubleTap)
+        m["longPress"] = specToWebMap(b.longPress)
+        b.posX?.let { m["posX"] = it.toDouble() }
+        b.posY?.let { m["posY"] = it.toDouble() }
+        return m
+    }
+
+    private fun layerToWebMap(layer: AndroidAppLayer): Map<String, Any?> {
+        val ovMap = LinkedHashMap<String, Any?>()
+        layer.overrides.forEach { (bId, ov) ->
+            val o = LinkedHashMap<String, Any?>()
+            ov.single?.let { o["single"] = specToWebMap(it) }
+            ov.doubleTap?.let { o["doubleTap"] = specToWebMap(it) }
+            ov.longPress?.let { o["longPress"] = specToWebMap(it) }
+            ovMap[bId] = o
+        }
+        return linkedMapOf(
+            "id" to layer.id,
+            "packageName" to layer.packageName,
+            "appName" to layer.appName,
+            "enabled" to layer.enabled,
+            "overrides" to ovMap,
+        )
+    }
+
+    private fun remoteToWebMap(r: AndroidRemoteProfile): Map<String, Any?> = linkedMapOf(
+        "id" to r.id,
+        "name" to r.name,
+        "transport" to r.transport,
+        "deviceName" to r.deviceName,
+        "deviceAddress" to r.deviceAddress,
+        "hasPhoto" to (!r.photoPath.isNullOrBlank() && java.io.File(r.photoPath).exists()),
+        "appLayersEnabled" to r.appLayersEnabled,
+        "bindings" to r.bindings.map { bindingToWebMap(it) },
+        "appLayers" to r.appLayers.map { layerToWebMap(it) },
+    )
+
+    private fun scanDetectedHardwareDevicesForWeb(): List<Map<String, Any?>> {
+        val out = ArrayList<Map<String, Any?>>()
+        val seenVidPids = HashSet<Long>()
+        val seenNames = HashSet<String>()
+
+        // 1. Plugged-in USB HID receivers (2.4G / USB dongles)
+        runCatching {
+            val mgr = usbManager ?: return@runCatching
+            val hidList = mgr.deviceList.values.filter { d ->
+                UsbOtgBridge.isUsb0416Receiver(d.vendorId, d.productId) ||
+                    (0 until d.interfaceCount).any { d.getInterface(it).interfaceClass == UsbConstants.USB_CLASS_HID }
+            }
+            RemoteAccessibilityService.connectedUsbVidPids = hidList
+                .map { RemoteAccessibilityService.usbVidPidKey(it.vendorId, it.productId) }
+                .toSet()
+            hidList.forEach { d ->
+                val vidPid = RemoteAccessibilityService.usbVidPidKey(d.vendorId, d.productId)
+                if (!seenVidPids.add(vidPid)) return@forEach
+                val cleanName = sanitizeUsbProductName(d.productName, d.vendorId, d.productId)
+                val addr = "usb:%04x:%04x".format(d.vendorId, d.productId)
+                seenNames.add(cleanName.lowercase())
+                out.add(
+                    linkedMapOf(
+                        "id" to addr,
+                        "name" to cleanName,
+                        "transport" to "usb",
+                        "deviceName" to cleanName,
+                        "deviceAddress" to addr,
+                        "connected" to true,
+                        "status" to "USB 已插入（就绪）",
+                        "detail" to "USB %04X:%04X".format(d.vendorId, d.productId),
+                    )
+                )
+            }
+        }
+
+        // 2. Active external InputDevices (connected Bluetooth HID remotes or USB HID missed by UsbManager)
+        runCatching {
+            for (id in InputDevice.getDeviceIds()) {
+                val dev = InputDevice.getDevice(id) ?: continue
+                if (dev.isVirtual) continue
+                val hasKeySource = (dev.sources and (InputDevice.SOURCE_KEYBOARD or InputDevice.SOURCE_DPAD)) != 0
+                if (!hasKeySource) continue
+                val isExt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    dev.isExternal
+                } else {
+                    dev.vendorId > 1 && dev.productId > 0
+                }
+                if (!isExt) continue
+                val vidPid = if (dev.vendorId > 0 && dev.productId > 0) {
+                    RemoteAccessibilityService.usbVidPidKey(dev.vendorId, dev.productId)
+                } else {
+                    0L
+                }
+                if (vidPid != 0L && seenVidPids.contains(vidPid)) continue
+                val cleanName = if (UsbOtgBridge.isUsb0416Receiver(dev.vendorId, dev.productId)) {
+                    sanitizeUsbProductName(dev.name, dev.vendorId, dev.productId)
+                } else {
+                    dev.name?.trim().orEmpty().ifEmpty { "外接遥控器" }
+                }
+                val isUsb = UsbOtgBridge.isUsb0416Receiver(dev.vendorId, dev.productId)
+                if (!RemoteAccessibilityService.isVerifiedExternalRemote(
+                        apiLevel = Build.VERSION.SDK_INT,
+                        isExternal = isExt,
+                        isVirtual = dev.isVirtual,
+                        deviceId = dev.id,
+                        deviceName = dev.name,
+                        connectedRemoteName = "",
+                        vendorId = dev.vendorId,
+                        productId = dev.productId,
+                        connectedUsbIds = RemoteAccessibilityService.connectedUsbVidPids,
+                    )
+                ) {
+                    continue
+                }
+                if (vidPid != 0L) seenVidPids.add(vidPid)
+                if (!seenNames.add(cleanName.lowercase())) continue
+                val addr = if (vidPid != 0L) {
+                    (if (isUsb) "usb:" else "hid:") + "%04x:%04x".format(dev.vendorId, dev.productId)
+                } else {
+                    "input:${dev.id}"
+                }
+                out.add(
+                    linkedMapOf(
+                        "id" to addr,
+                        "name" to cleanName,
+                        "transport" to if (isUsb) "usb" else "bluetooth",
+                        "deviceName" to cleanName,
+                        "deviceAddress" to addr,
+                        "connected" to true,
+                        "status" to if (isUsb) "USB 已插入（就绪）" else "外接已连接（就绪）",
+                        "detail" to if (vidPid != 0L) "%04X:%04X".format(dev.vendorId, dev.productId) else "系统输入设备",
+                    )
+                )
+            }
+        }
+
+        // 3. System-paired Bluetooth devices (best-effort; skipped cleanly when BT permission isn't granted)
+        runCatching {
+            if (hasBluetoothConnectPermission()) {
+                refreshBondedDevices()
+                _uiState.value.bondedBtItems.forEach { bt ->
+                    val name = bt.name.trim().ifEmpty { bt.address }
+                    if (!seenNames.add(name.lowercase())) return@forEach
+                    out.add(
+                        linkedMapOf(
+                            "id" to "bt:${bt.address}",
+                            "name" to name,
+                            "transport" to "bluetooth",
+                            "deviceName" to name,
+                            "deviceAddress" to bt.address,
+                            "connected" to false,
+                            "status" to if (bt.isLikelyRemote) "系统蓝牙已配对（遥控/输入）" else "系统蓝牙已配对（${bt.categoryHint}）",
+                            "detail" to bt.address,
+                        )
+                    )
+                }
+            }
+        }
+
+        return out
+    }
+
+    fun webRemotesDetailForWeb(): Map<String, Any?> {
+        val st = _uiState.value
+        val detected = scanDetectedHardwareDevicesForWeb()
+        val apps = phoneRemoteHost.listLaunchableApps().map { app ->
+            linkedMapOf("packageName" to app.packageName, "label" to app.name)
+        }
+        val actionsCatalog = AndroidKeyAction.entries.map { act ->
+            linkedMapOf(
+                "id" to act.id,
+                "label" to act.label,
+                "shortLabel" to act.shortLabel,
+                "group" to act.group,
+            )
+        }
+        return linkedMapOf(
+            "deviceName" to phoneRemoteHost.deviceName(),
+            "appVersion" to phoneRemoteHost.appVersion(),
+            "isTvMode" to st.isTvMode,
+            "accessibilityEnabled" to st.accessibilityEnabled,
+            "remappingEnabled" to st.remappingEnabled,
+            "cursorSpeedLevel" to st.cursorSpeedLevel,
+            "activeRemoteId" to st.activeRemoteId,
+            "autoStartOnBoot" to st.autoStartOnBoot,
+            "detectedDevices" to detected,
+            "remotes" to st.remotes.map { remoteToWebMap(it) },
+            "installedApps" to apps,
+            "actionsCatalog" to actionsCatalog,
+        )
+    }
+
+    fun readRemotePhotoBytesForWeb(remoteId: String): Pair<ByteArray, String>? {
+        val remote = _uiState.value.remotes.firstOrNull { it.id == remoteId } ?: return null
+        val path = remote.photoPath?.takeIf { it.isNotBlank() } ?: return null
+        val file = java.io.File(path)
+        if (!file.exists() || !file.isFile) return null
+        val bytes = runCatching { file.readBytes() }.getOrNull() ?: return null
+        val mime = if (file.name.endsWith(".png", ignoreCase = true)) "image/png" else "image/jpeg"
+        return bytes to mime
+    }
+
+    fun webCreateRemote(
+        name: String,
+        transport: String,
+        deviceName: String = "",
+        deviceAddress: String = "",
+    ): Result<Map<String, Any?>> = synchronized(backupLock) {
+        val cleanName = name.trim().ifEmpty { deviceName.trim().ifEmpty { "我的遥控器" } }
+        val cleanTransport = if (transport.trim().equals("usb", ignoreCase = true)) "usb" else "bluetooth"
+        val created = createRemote(
+            name = cleanName,
+            photoPath = null,
+            transport = cleanTransport,
+            deviceName = deviceName.trim(),
+            deviceAddress = deviceAddress.trim(),
+            startPhotoLearning = false,
+        )
+        Result.success(remoteToWebMap(created))
+    }
+
+    fun webRenameRemote(remoteId: String, name: String): Boolean = synchronized(backupLock) {
+        val clean = name.trim()
+        if (clean.isEmpty()) return false
+        val st = _uiState.value
+        if (st.remotes.none { it.id == remoteId }) return false
+        val next = st.remotes.map { if (it.id == remoteId) it.copy(name = clean) else it }
+        persistRemotes(next, st.activeRemoteId)
+        true
+    }
+
+    fun webDeleteRemote(remoteId: String): Boolean = synchronized(backupLock) {
+        if (_uiState.value.remotes.none { it.id == remoteId }) return false
+        deleteRemote(remoteId)
+        true
+    }
+
+    fun webUploadRemotePhoto(remoteId: String, rawBase64: String, mime: String): Result<Unit> = synchronized(backupLock) {
+        val st = _uiState.value
+        val target = st.remotes.firstOrNull { it.id == remoteId }
+            ?: return Result.failure(IllegalArgumentException("找不到对应遥控器"))
+        val cleanB64 = rawBase64.substringAfter("base64,", rawBase64).trim()
+        if (cleanB64.isEmpty()) {
+            return Result.failure(IllegalArgumentException("照片数据为空"))
+        }
+        val rawBytes = runCatching { PhoneRemoteWs.base64Decode(cleanB64) }.getOrElse {
+            return Result.failure(IllegalArgumentException("照片编码无效"))
+        }
+        if (rawBytes.isEmpty() || rawBytes.size > 6 * 1024 * 1024) {
+            return Result.failure(IllegalArgumentException("照片体积超出 6 MB 限制"))
+        }
+        val normalizedBytes = runCatching {
+            val bmp = android.graphics.BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
+                ?: return@runCatching rawBytes
+            val maxSide = maxOf(bmp.width, bmp.height)
+            val scaled = if (maxSide > 1400) {
+                val ratio = 1400f / maxSide.toFloat()
+                android.graphics.Bitmap.createScaledBitmap(
+                    bmp,
+                    (bmp.width * ratio).toInt().coerceAtLeast(1),
+                    (bmp.height * ratio).toInt().coerceAtLeast(1),
+                    true,
+                )
+            } else {
+                bmp
+            }
+            val baos = ByteArrayOutputStream()
+            scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, 88, baos)
+            if (scaled !== bmp) scaled.recycle()
+            bmp.recycle()
+            baos.toByteArray()
+        }.getOrDefault(rawBytes)
+
+        val savedPath = AndroidConfigBackup.writeRestoredPhoto(
+            context = context.applicationContext,
+            remoteId = remoteId,
+            bytes = normalizedBytes,
+            mime = if (mime.equals("image/png", ignoreCase = true) && normalizedBytes === rawBytes) "image/png" else "image/jpeg",
+        ) ?: return Result.failure(IllegalStateException("保存照片文件失败"))
+
+        val oldPhoto = target.photoPath
+        val next = st.remotes.map { if (it.id == remoteId) it.copy(photoPath = savedPath) else it }
+        persistRemotes(next, st.activeRemoteId)
+        if (!oldPhoto.isNullOrBlank() && oldPhoto != savedPath) {
+            AndroidRemotePhotoStore.deletePhotoFile(oldPhoto)
+        }
+        Result.success(Unit)
+    }
+
+    fun startWebKeyLearn(): Map<String, Any?> {
+        synchronized(webLearnLock) {
+            webLearnActive = true
+            webLastKey = null
+        }
+        setLearningMode(true)
+        return pollWebKeyLearn()
+    }
+
+    fun stopWebKeyLearn() {
+        synchronized(webLearnLock) {
+            webLearnActive = false
+        }
+        setLearningMode(false)
+    }
+
+    fun pollWebKeyLearn(): Map<String, Any?> = synchronized(webLearnLock) {
+        linkedMapOf(
+            "active" to webLearnActive,
+            "seq" to webLearnSeq,
+            "key" to webLastKey,
+        )
+    }
+
+    fun webSaveBinding(remoteId: String, map: Map<String, Any?>): Result<Map<String, Any?>> = synchronized(backupLock) {
+        val st = _uiState.value
+        val target = st.remotes.firstOrNull { it.id == remoteId }
+            ?: return Result.failure(IllegalArgumentException("找不到对应遥控器"))
+        val kc = map.intVal("keyCode", 0)
+        val sc = map.intVal("scanCode", 0)
+        val trig = map.str("trigger").trim().ifEmpty { AndroidKeyCatalog.makeTrigger(kc, sc) }
+        if (kc == 0 && sc == 0 && trig.isBlank()) {
+            return Result.failure(IllegalArgumentException("缺少遥控器按键编码"))
+        }
+        val reqId = map.str("id").trim()
+        val existing = target.bindings.firstOrNull {
+            (reqId.isNotEmpty() && it.id == reqId) || it.matchesKey(kc, sc, trig)
+        }
+        val px = (map["posX"] as? Number)?.toFloat() ?: existing?.posX
+        val py = (map["posY"] as? Number)?.toFloat() ?: existing?.posY
+        val updated = AndroidKeyBinding(
+            id = existing?.id ?: reqId.ifEmpty { java.util.UUID.randomUUID().toString() },
+            keyCode = kc,
+            scanCode = sc,
+            trigger = trig,
+            keyName = map.str("keyName").trim().ifEmpty {
+                existing?.keyName ?: AndroidKeyCatalog.friendlyKeyName(kc, sc, trig)
+            },
+            single = if (map.containsKey("single")) webMapToSpec(map.objVal("single")) else (existing?.single ?: AndroidActionSpec()),
+            doubleTap = if (map.containsKey("doubleTap")) webMapToSpec(map.objVal("doubleTap")) else (existing?.doubleTap ?: AndroidActionSpec()),
+            longPress = if (map.containsKey("longPress")) webMapToSpec(map.objVal("longPress")) else (existing?.longPress ?: AndroidActionSpec()),
+            posX = px,
+            posY = py,
+        )
+        val nextBindings = target.bindings.filterNot { it.id == updated.id } + updated
+        val nextRemotes = st.remotes.map { if (it.id == target.id) it.copy(bindings = nextBindings) else it }
+        persistRemotes(nextRemotes, st.activeRemoteId)
+        Result.success(bindingToWebMap(updated))
+    }
+
+    fun webDeleteBinding(remoteId: String, bindingId: String): Boolean = synchronized(backupLock) {
+        val st = _uiState.value
+        val target = st.remotes.firstOrNull { it.id == remoteId } ?: return false
+        if (target.bindings.none { it.id == bindingId }) return false
+        val nextBindings = target.bindings.filterNot { it.id == bindingId }
+        val nextLayers = target.appLayers.map { l -> l.copy(overrides = l.overrides - bindingId) }
+        val nextRemotes = st.remotes.map {
+            if (it.id == target.id) it.copy(bindings = nextBindings, appLayers = nextLayers) else it
+        }
+        persistRemotes(nextRemotes, st.activeRemoteId)
+        true
+    }
+
+    fun webSaveAppLayer(
+        remoteId: String,
+        packageName: String,
+        appName: String,
+        enabled: Boolean,
+    ): Result<Map<String, Any?>> = synchronized(backupLock) {
+        val pkg = packageName.trim()
+        if (pkg.isEmpty()) return Result.failure(IllegalArgumentException("请选择应用包名"))
+        val st = _uiState.value
+        val target = st.remotes.firstOrNull { it.id == remoteId }
+            ?: return Result.failure(IllegalArgumentException("找不到对应遥控器"))
+        val existing = target.appLayers.firstOrNull { it.packageName == pkg }
+        val layer = if (existing != null) {
+            existing.copy(appName = appName.trim().ifEmpty { existing.appName }, enabled = enabled)
+        } else {
+            AndroidAppLayer(
+                packageName = pkg,
+                appName = appName.trim().ifEmpty { pkg },
+                enabled = enabled,
+            )
+        }
+        val nextLayers = target.appLayers.filterNot { it.id == layer.id } + layer
+        val nextRemotes = st.remotes.map { if (it.id == target.id) it.copy(appLayers = nextLayers) else it }
+        persistRemotes(nextRemotes, st.activeRemoteId)
+        Result.success(layerToWebMap(layer))
+    }
+
+    fun webDeleteAppLayer(remoteId: String, layerId: String): Boolean = synchronized(backupLock) {
+        val st = _uiState.value
+        val target = st.remotes.firstOrNull { it.id == remoteId } ?: return false
+        if (target.appLayers.none { it.id == layerId }) return false
+        val nextLayers = target.appLayers.filterNot { it.id == layerId }
+        val nextRemotes = st.remotes.map { if (it.id == target.id) it.copy(appLayers = nextLayers) else it }
+        persistRemotes(nextRemotes, st.activeRemoteId)
+        true
+    }
+
+    fun webSaveLayerOverride(
+        remoteId: String,
+        layerId: String,
+        bindingId: String,
+        slotId: String,
+        specMap: Map<String, Any?>?,
+    ): Boolean = synchronized(backupLock) {
+        val st = _uiState.value
+        val target = st.remotes.firstOrNull { it.id == remoteId } ?: return false
+        val layer = target.appLayers.firstOrNull { it.id == layerId } ?: return false
+        val slot = AndroidGestureSlot.entries.firstOrNull { it.id == slotId } ?: AndroidGestureSlot.SINGLE
+        val spec = if (specMap == null || specMap.str("action").isBlank() || specMap.str("action") == "inherit") {
+            null
+        } else {
+            webMapToSpec(specMap)
+        }
+        val cur = layer.overrides[bindingId] ?: AndroidLayerOverride()
+        val updatedOv = cur.withSpec(slot, spec)
+        val nextOverrides = if (updatedOv.isEmpty) {
+            layer.overrides - bindingId
+        } else {
+            layer.overrides + (bindingId to updatedOv)
+        }
+        val nextLayers = target.appLayers.map { if (it.id == layerId) it.copy(overrides = nextOverrides) else it }
+        val nextRemotes = st.remotes.map { if (it.id == target.id) it.copy(appLayers = nextLayers) else it }
+        persistRemotes(nextRemotes, st.activeRemoteId)
+        true
+    }
+
+    fun trimMemoryCaches() {
+        phoneRemoteHost.trimMemory()
+    }
+
     fun close() {
+        phoneRemoteServer.stop()
         cancelVoiceWatchdog()
         RemoteAccessibilityService.interceptEnabled = false
         RemoteAccessibilityService.learningMode = false

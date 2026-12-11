@@ -191,6 +191,7 @@ mod daemon {
             "ready" => Some(HelperEvent::Ready {
                 interfaces: v.get("interfaces").and_then(Value::as_u64).unwrap_or(4) as u8,
                 audio: v.get("audio").and_then(Value::as_bool).unwrap_or(false),
+                product: v.get("product").and_then(Value::as_u64).unwrap_or(0x0602) as u16,
             }),
             "descriptor" => Some(HelperEvent::Descriptor {
                 interface: v.get("interface")?.as_u64()? as u8,

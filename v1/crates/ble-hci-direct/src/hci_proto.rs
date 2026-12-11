@@ -984,6 +984,28 @@ pub fn encode_att_write_cmd(handle: u16, value: &[u8]) -> Vec<u8> {
     pdu
 }
 
+/// Build an ATT Write Request (`0x12`) for characteristics that advertise `Write` (`0x08`)
+/// without `Write Without Response` (`0x04`).
+pub fn encode_att_write_req(handle: u16, value: &[u8]) -> Vec<u8> {
+    let mut pdu = Vec::with_capacity(3 + value.len());
+    pdu.push(ATT_OP_WRITE_REQ);
+    pdu.extend_from_slice(&handle.to_le_bytes());
+    pdu.extend_from_slice(value);
+    pdu
+}
+
+/// Choose ATT Write Request (`0x12`) vs Write Command (`0x52`) for FIBER0D `0xFB` control writes.
+/// Feature reports (`type=3`) on some firmware batches only advertise `Write` (`0x08`) without
+/// `Write Without Response` (`0x04`); otherwise keep `Write Command` for verified wire parity.
+pub fn encode_fiber0d_cmd_write(handle: u16, props: Option<u8>, value: &[u8]) -> (Vec<u8>, bool) {
+    let use_write_req = props.is_some_and(|p| (p & 0x04) == 0 && (p & 0x08) != 0);
+    if use_write_req {
+        (encode_att_write_req(handle, value), true)
+    } else {
+        (encode_att_write_cmd(handle, value), false)
+    }
+}
+
 /// Persisted BLE JustWorks / SMP bonding record for instant reconnect across restarts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BleBondRecord {
@@ -1009,8 +1031,8 @@ pub struct BleBondRecord {
 
 /// Bump when what a cached layout records changes. 1: `firmware` is the Software Revision String
 /// (0x2A28) like 0.3.x; caches without a version recorded the Firmware Revision String (0x2A26).
-/// 2: Battery Level (0x2A19) handles.
-pub const GATT_LAYOUT_VERSION: u8 = 2;
+/// 2: Battery Level (0x2A19) handles. 3: `cmd_props` (`0xFB` characteristic properties).
+pub const GATT_LAYOUT_VERSION: u8 = 3;
 
 /// Everything a reconnect needs from a remote's GATT database: handles only, no keys.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1029,6 +1051,10 @@ pub struct GattLayout {
     /// Reports that notify although not "input": (value handle, report id, CCCD handles).
     pub notifying_non_input: Vec<(u16, u8, Vec<u16>)>,
     pub cmd_handle: Option<u16>,
+    /// GATT characteristic properties byte of `cmd_handle` (`0xFB`), used to pick Write Request vs
+    /// Write Command when a Feature report omits `Write Without Response` (`0x04`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cmd_props: Option<u8>,
     pub firmware: String,
     pub pnp_raw: Vec<u8>,
     /// ATV Voice (TX, RX, CTL) value handles and the RX / CTL CCCDs.

@@ -231,7 +231,9 @@ impl Drop for WinRawInputReader {
 mod native {
     use super::*;
     use remotehub_core::model::RawKeyPacket;
-    use remotehub_core::protocols::RECEIVER_0416_0602;
+    use remotehub_core::protocols::{
+        RECEIVER_0416_0601, RECEIVER_0416_0602, is_usb_0416_receiver,
+    };
     use remotehub_core::source::{ChannelHealth, HealthCode, SourceStatus, TransportKind};
     use std::collections::{BTreeMap, HashMap, HashSet};
     use std::ffi::OsStr;
@@ -663,12 +665,14 @@ mod native {
             if vid == 0 && pid == 0 {
                 continue;
             }
-            let is_0416 = (vid, pid) == RECEIVER_0416_0602;
+            let is_0416 = is_usb_0416_receiver(vid, pid);
             let prefix = if transport == "蓝牙" { "bt" } else { "usb" };
             dedup.entry((transport, vid, pid)).or_insert_with(|| DetectedDevice {
                 id: format!("{prefix}:{vid:04x}:{pid:04x}"),
-                name: if is_0416 {
+                name: if (vid, pid) == RECEIVER_0416_0602 {
                     "专用 USB 接收器 (0416:0602)".to_string()
+                } else if (vid, pid) == RECEIVER_0416_0601 {
+                    "专用 USB 接收器 (0416:0601)".to_string()
                 } else if let Some(name) = system_device_name(&info.path, transport) {
                     name
                 } else if transport == "蓝牙" {

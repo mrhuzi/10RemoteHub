@@ -30,7 +30,9 @@ pub use protocols::{
 };
 pub use source::{ChannelHealth, HealthCode, InputSource, SourceError, SourceEvent, SourceStatus, TransportKind};
 pub use updater::{
-    DEFAULT_RELEASES_PAGE_URL, DEFAULT_UPDATE_FEED_URL, ReleaseInfo, SemVer, UpdateError,
-    UpdatePreferences, current_platform_target, is_newer_version, parse_release_manifest,
+    DEFAULT_RELEASES_PAGE_URL, DEFAULT_UPDATE_FEED_URL, OFFICIAL_SITE_DOWNLOAD_BASE,
+    OFFICIAL_SITE_LATEST_FEED_URL, ReleaseInfo, SemVer, UpdateError, UpdatePreferences,
+    current_platform_target, default_update_feed_sources, github_download_sources,
+    is_newer_version, official_site_download_url, parse_release_manifest,
     parse_sha256sums_for_asset,
 };

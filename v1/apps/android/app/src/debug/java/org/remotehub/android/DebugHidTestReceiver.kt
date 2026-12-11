@@ -23,6 +23,40 @@ class DebugHidTestReceiver : BroadcastReceiver() {
         val ctrl = RemoteSessionRuntime.get(context.applicationContext)
         val main = Handler(Looper.getMainLooper())
 
+        if (intent.hasExtra("export_backup")) {
+            val path = intent.getStringExtra("export_backup")?.trim().orEmpty()
+            if (path.isNotEmpty()) {
+                Thread {
+                    runCatching {
+                        val file = java.io.File(path)
+                        file.parentFile?.mkdirs()
+                        file.writeText(ctrl.exportBackupJson(), Charsets.UTF_8)
+                        Log.d("10RemoteHub-Debug", "export_backup ok -> ${file.absolutePath} (${file.length()} bytes)")
+                    }.onFailure { err ->
+                        Log.w("10RemoteHub-Debug", "export_backup failed: ${err.message}")
+                    }
+                }.start()
+            }
+            return
+        }
+
+        if (intent.hasExtra("import_backup")) {
+            val path = intent.getStringExtra("import_backup")?.trim().orEmpty()
+            val mode = org.remotehub.android.core.BackupImportMode.fromWire(intent.getStringExtra("mode"))
+            if (path.isNotEmpty()) {
+                Thread {
+                    runCatching {
+                        val raw = java.io.File(path).readText(Charsets.UTF_8)
+                        val msg = ctrl.importBackupJson(raw, mode).getOrThrow()
+                        Log.d("10RemoteHub-Debug", "import_backup ok: $msg")
+                    }.onFailure { err ->
+                        Log.w("10RemoteHub-Debug", "import_backup failed: ${err.message}")
+                    }
+                }.start()
+            }
+            return
+        }
+
         val probe = intent.getStringExtra("probe_urls")?.trim().orEmpty()
         if (probe.isNotEmpty()) {
             Thread { probeUrls(probe.split(",").map { it.trim() }.filter { it.isNotEmpty() }) }.start()

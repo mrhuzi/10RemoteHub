@@ -129,9 +129,16 @@ impl MobileCoreSession {
             .collect())
     }
 
-    /// Initial handshake frame to write to USB `0416:0602` OUT endpoint `0x05` after claiming MI_03.
+    /// Select the active USB `0416` receiver product (`0x0601` XFRB303 vs `0x0602`) and reset its voice state machine.
+    pub fn init_usb_0416(&self, product: u16) {
+        let mut guard = self.inner.lock().unwrap();
+        guard.usb_voice = Usb0416VoiceSession::new_for_product(product);
+    }
+
+    /// Initial handshake frame to write to USB `0416:0602` / `0416:0601` OUT endpoint after claiming MI_03.
     pub fn usb_0416_ready_frame(&self) -> Vec<u8> {
-        Usb0416VoiceSession::ready_handshake_frame()
+        let variant = self.inner.lock().unwrap().usb_voice.variant();
+        Usb0416VoiceSession::ready_handshake_frame_for(variant)
     }
 
     /// Feed one 64-byte USB `0416:0602` voice endpoint (`0x84`) report.
@@ -264,5 +271,31 @@ impl MobileCoreSession {
             RemoteLibrary::from_json_str(raw_json).map_err(|e| FfiError::Core(e.to_string()))?;
         lib.to_json_pretty(None)
             .map_err(|e| FfiError::Core(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usb_0416_0601_init_switches_ready_frame_and_protocol() {
+        let session = MobileCoreSession::new();
+        // Default is 0416:0602 (`01 08 01 00`).
+        assert_eq!(&session.usb_0416_ready_frame()[..4], &[0x01, 0x08, 0x01, 0x00]);
+
+        // Switching to 0416:0601 updates ready frame to `01 07 05 00` and skips `01 08` on press.
+        session.init_usb_0416(0x0601);
+        assert_eq!(&session.usb_0416_ready_frame()[..4], &[0x01, 0x07, 0x05, 0x00]);
+
+        let mut press = [0u8; 64];
+        press[0] = 0x01;
+        press[1] = 0x82;
+        press[2] = 0x03;
+        press[6] = 0x01;
+        let out = session.feed_usb_0416_voice(&press, 100);
+        assert_eq!(out.outbound_commands.len(), 2);
+        assert_eq!(&out.outbound_commands[0][..4], &[0x01, 0x82, 0x01, 0x00]);
+        assert_eq!(&out.outbound_commands[1][..4], &[0x01, 0x01, 0x01, 0x00]);
     }
 }

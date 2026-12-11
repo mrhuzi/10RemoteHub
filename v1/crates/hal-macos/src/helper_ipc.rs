@@ -9,7 +9,7 @@ use remotehub_core::hid_reports::HidReports;
 #[cfg(target_os = "macos")]
 use remotehub_core::model::RawKeyPacket;
 #[cfg(target_os = "macos")]
-use remotehub_core::protocols::RECEIVER_0416_0602;
+use remotehub_core::protocols::{RECEIVER_0416_0601, RECEIVER_0416_0602};
 use remotehub_core::source::SourceEvent;
 use remotehub_core::source::HealthCode;
 #[cfg(target_os = "macos")]
@@ -44,6 +44,10 @@ pub enum HelperRequest {
     Shutdown,
 }
 
+fn default_receiver_product() -> u16 {
+    0x0602
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HelperEvent {
@@ -55,6 +59,8 @@ pub enum HelperEvent {
     Ready {
         interfaces: u8,
         audio: bool,
+        #[serde(default = "default_receiver_product")]
+        product: u16,
     },
     Descriptor {
         interface: u8,
@@ -549,9 +555,14 @@ impl Drop for MacHelperCollector {
 }
 
 #[cfg(target_os = "macos")]
-fn receiver_status(code: HealthCode, hint: &str) -> SourceEvent {
+fn receiver_source_id(product: u16) -> String {
+    format!("usb:0416:{product:04x}")
+}
+
+#[cfg(target_os = "macos")]
+fn receiver_status(product: u16, code: HealthCode, hint: &str) -> SourceEvent {
     SourceEvent::StatusChanged(SourceStatus {
-        source_id: "usb:0416:0602".to_string(),
+        source_id: receiver_source_id(product),
         transport: TransportKind::UsbDirect,
         keys: ChannelHealth::Unavailable {
             code,
@@ -593,7 +604,15 @@ fn run_client_loop(
         // Track presence even while another remote is in use: a receiver we handed back is
         // re-enumerated by the system (~10 s offline), and switching back must still wait for it
         // to settle instead of trusting a presence time from before.
-        let present = usb_device_present(RECEIVER_0416_0602.0, RECEIVER_0416_0602.1);
+        let present_pid = if usb_device_present(RECEIVER_0416_0602.0, RECEIVER_0416_0602.1) {
+            Some(RECEIVER_0416_0602.1)
+        } else if usb_device_present(RECEIVER_0416_0601.0, RECEIVER_0416_0601.1) {
+            Some(RECEIVER_0416_0601.1)
+        } else {
+            None
+        };
+        let present = present_pid.is_some();
+        let mut active_pid = present_pid.unwrap_or(RECEIVER_0416_0602.1);
         policy.observe_presence(present, now);
         match gate.observe(wanted.load(Ordering::SeqCst), now) {
             WantDecision::Idle => {
@@ -619,7 +638,7 @@ fn run_client_loop(
                 report(
                     &mut last_reported,
                     "absent",
-                    receiver_status(HealthCode::WaitingForDevice, "等待 USB 接收器插入。"),
+                    receiver_status(active_pid, HealthCode::WaitingForDevice, "等待 USB 接收器插入。"),
                 );
             }
             // A failed attempt keeps its error status until「重新检测」or a replug.
@@ -634,6 +653,7 @@ fn run_client_loop(
                 &mut last_reported,
                 "helper_missing",
                 receiver_status(
+                    active_pid,
                     HealthCode::DriverInterfaceInactive,
                     "后台读取组件未运行，请稍候；若持续出现请重新安装 10RemoteHub 安装包。",
                 ),
@@ -711,10 +731,12 @@ fn run_client_loop(
                                 }
                             }
                         }
-                        HelperEvent::Ready { audio, .. } => {
+                        HelperEvent::Ready { audio, product, .. } => {
+                            active_pid = product;
+                            decoder.set_product(product);
                             session_ready = true;
                             on_event(SourceEvent::StatusChanged(SourceStatus {
-                                source_id: "usb:0416:0602".to_string(),
+                                source_id: receiver_source_id(active_pid),
                                 transport: TransportKind::UsbDirect,
                                 keys: ChannelHealth::Ready,
                                 voice: if audio {
@@ -737,7 +759,7 @@ fn run_client_loop(
                                             source: "captured".to_string(),
                                             transport: "usb_direct".to_string(),
                                             vendor: RECEIVER_0416_0602.0,
-                                            product: RECEIVER_0416_0602.1,
+                                            product: active_pid,
                                             interface: Some(interface),
                                             report_id,
                                             usage_page: parsed_usage.map(|(p, _)| p),
@@ -796,7 +818,7 @@ fn run_client_loop(
                                 continue;
                             };
                             on_event(SourceEvent::StatusChanged(SourceStatus {
-                                source_id: "usb:0416:0602".to_string(),
+                                source_id: receiver_source_id(active_pid),
                                 transport: TransportKind::UsbDirect,
                                 keys: ChannelHealth::Unavailable { code, hint },
                                 voice: ChannelHealth::NotApplicable,
@@ -824,6 +846,7 @@ fn run_client_loop(
             && !restart_requested
         {
             on_event(receiver_status(
+                active_pid,
                 HealthCode::IoError,
                 "USB 接收器读取已停止，请点击「重新检测」；若仍失败，请拔下接收器重新插入。",
             ));
@@ -835,6 +858,7 @@ fn run_client_loop(
 struct MacUsbAudioDecoder {
     decoder: G7221Decoder,
     last_seq: Option<u32>,
+    is_0601: bool,
 }
 
 #[cfg(target_os = "macos")]
@@ -843,7 +867,12 @@ impl MacUsbAudioDecoder {
         Self {
             decoder: G7221Decoder::new(),
             last_seq: None,
+            is_0601: false,
         }
+    }
+
+    fn set_product(&mut self, product: u16) {
+        self.is_0601 = product == RECEIVER_0416_0601.1;
     }
 
     fn reset(&mut self) {
@@ -853,12 +882,19 @@ impl MacUsbAudioDecoder {
 
     /// Decode one 64-byte `01 81` frame from `Capture.c`, aligning filler/sequence handling
     /// with `remotehub_core::protocols::Usb0416VoiceSession`:
-    /// - Skip `0xFFFFFFFF` filler frames (sent by both `XFDA400_B` and `XFDAG01_B`);
-    /// - Reset decoder on a genuine counter restart to 0 (e.g. after stale buffered frames),
-    ///   but NOT on normal 8-bit `255 -> 0` wraparound (`XFDA400_B`) or double-0 open.
+    /// - For `0416:0601`, drop explicit end frames (`(bytes[2] & 0x0F) == 0 && bytes[3] == 0xFF`)
+    ///   and decode `&bytes[6..46]` directly without `bytes[46..50]` sequence/filler checks;
+    /// - For `0416:0602`, skip `0xFFFFFFFF` filler frames (`XFDA400_B` / `XFDAG01_B`) and
+    ///   reset on genuine counter restart to 0 (not on 8-bit `255 -> 0` wrap or double-0 open).
     fn decode_frame(&mut self, bytes: &[u8]) -> Option<Vec<u8>> {
         if bytes.len() != 64 || bytes[0] != 0x01 || bytes[1] != 0x81 {
             return None;
+        }
+        if self.is_0601 {
+            if (bytes[2] & 0x0F) == 0 && bytes[3] == 0xFF {
+                return None;
+            }
+            return self.decoder.decode(&bytes[6..46]).ok().map(|pcm| pcm.to_vec());
         }
         let seq = u32::from_le_bytes([bytes[46], bytes[47], bytes[48], bytes[49]]);
         if seq == u32::MAX {

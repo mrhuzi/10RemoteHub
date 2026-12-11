@@ -226,6 +226,136 @@ fn usb_0416_batch_xfda400_streams_without_handshake_acks() {
     let rel_ev = idle_s.feed_report(&[0x01, 0x82, 0x03, 0, 0, 0, 0x00, 0], 2000);
     assert!(rel_ev.commands.is_empty());
     assert_eq!(idle_s.phase(), Usb0416Phase::Idle);
+
+    // Leading filler frame opens implicit streaming, must NOT arm the 450 ms release-gap timer
+    // before real audio arrives (waits up to 2000 ms NO_AUDIO_TIMEOUT), and keepalive failure
+    // backs off keepalives for the rest of the implicit take (matches macOS Capture.c).
+    let mut filler_s = Usb0416VoiceSession::new();
+    let _ = filler_s.request_start(1000);
+    let open_ev = filler_s.feed_report(&pkts[0], 1040);
+    assert_eq!(open_ev.voice, Some(true));
+    assert!(filler_s.is_implicit_stream());
+    let ka1 = filler_s.tick(1040);
+    assert_eq!(ka1.commands.len(), 1);
+    assert_eq!(&ka1.commands[0][..4], &[0x01, 0x0A, 0x54, 0x45]);
+    filler_s.note_keepalive_failed();
+    // 700 ms after filler (> 450 ms release gap, < 2000 ms no-audio timeout): MUST still stay
+    // streaming AND must not emit another keepalive after keepalive backoff!
+    let mid = filler_s.tick(1740);
+    assert_eq!(filler_s.phase(), Usb0416Phase::Streaming);
+    assert!(mid.commands.is_empty());
+    assert!(mid.voice.is_none());
+    // Past 2000 ms with no real audio -> closes cleanly with `voice_no_audio_timeout`.
+    let end = filler_s.tick(3100);
+    assert_eq!(filler_s.phase(), Usb0416Phase::Idle);
+    assert_eq!(end.voice, Some(false));
+    assert_eq!(end.warnings, vec!["voice_no_audio_timeout".to_string()]);
+    assert!(!filler_s.is_implicit_stream());
+    // Idle sync backoff defers the next `01 08 01 00` until the requested interval elapses.
+    filler_s.note_idle_sync_backoff(3100, 20_000);
+    assert!(filler_s.tick(15_000).commands.is_empty());
+    assert_eq!(filler_s.tick(23_100).commands.len(), 1);
+}
+
+#[test]
+fn usb_0416_0601_xfrb303_voice_session_full_lifecycle() {
+    use remotehub_core::protocols::{
+        RECEIVER_0416_0601, Usb0416Variant, is_usb_0416_receiver,
+    };
+
+    assert!(is_usb_0416_receiver(0x0416, 0x0601));
+    assert!(is_usb_0416_receiver(0x0416, 0x0602));
+    assert!(!is_usb_0416_receiver(0x0416, 0x0300));
+    assert_eq!(
+        VoiceProtocolId::parse("usb-0416-0601"),
+        Some(VoiceProtocolId::Usb04160602)
+    );
+
+    let mut s = Usb0416VoiceSession::new_for_product(RECEIVER_0416_0601.1);
+    assert_eq!(s.variant(), Usb0416Variant::Pid0601);
+    assert_eq!(
+        &Usb0416VoiceSession::ready_handshake_frame_for(Usb0416Variant::Pid0601)[..4],
+        &[0x01, 0x07, 0x05, 0x00]
+    );
+
+    // 1. Idle heartbeat fires every 5 s with `01 07 05 00`.
+    assert!(s.tick(1_000).commands.is_empty());
+    assert!(s.tick(5_999).commands.is_empty());
+    let hb = s.tick(6_000);
+    assert_eq!(hb.commands, vec![pad_usb_0416_frame(&[0x01, 0x07, 0x05, 0x00])]);
+
+    // 2. Voice key press (`01 82 03 ... [6]=1`) immediately answers `01 82 01` + `01 01 01` (skips `01 08`).
+    let mut key_down = [0u8; 64];
+    key_down[0] = 0x01;
+    key_down[1] = 0x82;
+    key_down[2] = 0x03;
+    key_down[6] = 0x01;
+    let ev = s.feed_report(&key_down, 6_100);
+    assert_eq!(s.phase(), Usb0416Phase::HandshakeStep2);
+    assert_eq!(
+        ev.commands,
+        vec![
+            pad_usb_0416_frame(&[0x01, 0x82, 0x01, 0x00]),
+            pad_usb_0416_frame(&[0x01, 0x01, 0x01, 0x00]),
+        ]
+    );
+
+    // 3. Receiver ACKs `01 01 01 00` -> Streaming opens.
+    let ack = pad_usb_0416_frame(&[0x01, 0x01, 0x01, 0x00]);
+    let ev = s.feed_report(&ack, 6_120);
+    assert_eq!(s.phase(), Usb0416Phase::Streaming);
+    assert_eq!(ev.voice, Some(true));
+
+    // 4. Ten audio frames with non-sequential trailer bytes at [46..50] decode cleanly (no seq-gap abort!).
+    for i in 0..10u8 {
+        let mut frame = [0u8; 64];
+        frame[0] = 0x01;
+        frame[1] = 0x81;
+        frame[2] = 0x01;
+        frame[46] = i.wrapping_mul(17);
+        frame[47] = 0xAA;
+        let out = s.feed_report(&frame, 6_140 + u64::from(i) * 20);
+        assert_eq!(s.phase(), Usb0416Phase::Streaming);
+        assert_eq!(out.pcm_16k.len(), 640);
+        assert!(out.warnings.is_empty());
+    }
+    assert_eq!(s.audio_frames, 10);
+
+    // 5. Voice key release (`01 82 03 ... [6]=0`) sends `01 82 01` + `01 01 00` and emits voice=false.
+    let mut key_up = [0u8; 64];
+    key_up[0] = 0x01;
+    key_up[1] = 0x82;
+    key_up[2] = 0x03;
+    key_up[6] = 0x00;
+    let rel = s.feed_report(&key_up, 6_400);
+    assert_eq!(s.phase(), Usb0416Phase::Stopping);
+    assert_eq!(rel.voice, Some(false));
+    assert_eq!(
+        rel.commands,
+        vec![
+            pad_usb_0416_frame(&[0x01, 0x82, 0x01, 0x00]),
+            pad_usb_0416_frame(&[0x01, 0x01, 0x00, 0x00]),
+        ]
+    );
+
+    // 6. Explicit audio end marker (`01 81 00 FF ...`) cleanly returns to Idle.
+    let mut end_pkt = [0u8; 64];
+    end_pkt[0] = 0x01;
+    end_pkt[1] = 0x81;
+    end_pkt[2] = 0x00;
+    end_pkt[3] = 0xFF;
+    let fin = s.feed_report(&end_pkt, 6_420);
+    assert_eq!(s.phase(), Usb0416Phase::Idle);
+    assert!(fin.pcm_16k.is_empty());
+
+    // 7. Explicit audio end marker while still Streaming immediately emits voice=false & resets to Idle.
+    let _ = s.feed_report(&key_down, 7_000);
+    let _ = s.feed_report(&ack, 7_020);
+    assert_eq!(s.phase(), Usb0416Phase::Streaming);
+    let fin2 = s.feed_report(&end_pkt, 7_100);
+    assert_eq!(s.phase(), Usb0416Phase::Idle);
+    assert_eq!(fin2.voice, Some(false));
+    assert!(fin2.pcm_16k.is_empty());
 }
 
 #[test]
@@ -2529,11 +2659,43 @@ fn full_104_key_chords_and_multi_key_selections_validate_cleanly() {
 
 #[test]
 fn github_downloads_fall_back_to_mirrors_in_order() {
-    use remotehub_core::updater::{GITHUB_DOWNLOAD_MIRRORS, github_download_sources};
-    let u = "https://github.com/yizhixiaoheigou/10RemoteHub/releases/download/v1.0.0-rc.1/SHA256SUMS.txt";
-    let s = github_download_sources(u);
-    assert_eq!(s[0], u);
-    assert_eq!(s.len(), 1 + GITHUB_DOWNLOAD_MIRRORS.len());
-    assert_eq!(s[1], format!("https://gh-proxy.com/{u}"));
-    assert_eq!(github_download_sources("http://127.0.0.1:8799/latest.json"), vec!["http://127.0.0.1:8799/latest.json"]);
+    use remotehub_core::updater::{
+        DEFAULT_UPDATE_FEED_URL, GITHUB_DOWNLOAD_MIRRORS, OFFICIAL_SITE_DOWNLOAD_BASE,
+        OFFICIAL_SITE_LATEST_FEED_URL, default_update_feed_sources, github_download_sources,
+        official_site_download_url,
+    };
+    let meta = "https://github.com/yizhixiaoheigou/10RemoteHub/releases/download/v1.0.0-rc.1/SHA256SUMS.txt";
+    let s = github_download_sources(meta);
+    assert_eq!(s[0], format!("{OFFICIAL_SITE_DOWNLOAD_BASE}v1.0.0-rc.1/SHA256SUMS.txt"));
+    assert_eq!(s[1], meta);
+    assert_eq!(s.len(), 2 + GITHUB_DOWNLOAD_MIRRORS.len());
+    assert_eq!(s[2], format!("https://gh-proxy.com/{meta}"));
+
+    let pkg = "https://github.com/yizhixiaoheigou/10RemoteHub/releases/download/v1.0.1/10RemoteHub-1.0.1-macos-arm64-Setup.pkg";
+    let ps = github_download_sources(pkg);
+    assert_eq!(ps[0], format!("{OFFICIAL_SITE_DOWNLOAD_BASE}10RemoteHub-1.0.1-macos-arm64-Setup.pkg"));
+    assert_eq!(ps[1], pkg);
+
+    // 非官方仓库只走原地址 + 公益镜像，不映射官网。
+    let third_party = "https://github.com/other/repo/releases/download/v1.0.0/app.pkg";
+    assert_eq!(official_site_download_url(third_party), None);
+    let ts = github_download_sources(third_party);
+    assert_eq!(ts[0], third_party);
+    assert_eq!(ts.len(), 1 + GITHUB_DOWNLOAD_MIRRORS.len());
+
+    // 本地测试地址只直连。
+    assert_eq!(
+        github_download_sources("http://127.0.0.1:8799/latest.json"),
+        vec!["http://127.0.0.1:8799/latest.json"]
+    );
+
+    // 默认更新源先查 GitHub，再回退官网 latest.json。
+    assert_eq!(
+        default_update_feed_sources(DEFAULT_UPDATE_FEED_URL),
+        vec![DEFAULT_UPDATE_FEED_URL, OFFICIAL_SITE_LATEST_FEED_URL]
+    );
+    assert_eq!(
+        default_update_feed_sources("http://127.0.0.1:8799/latest.json"),
+        vec!["http://127.0.0.1:8799/latest.json"]
+    );
 }

@@ -264,11 +264,24 @@ fn select_takeover_targets<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
+    select_takeover_targets_inner(present_usb, requested_instance, vid, pid, best_effort, &parent_of)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn select_takeover_targets_inner(
+    present_usb: &[String],
+    requested_instance: Option<&str>,
+    vid: Option<u16>,
+    pid: Option<u16>,
+    best_effort: bool,
+    parent_of: &dyn Fn(&str) -> Option<String>,
+) -> Result<TakeoverSelection, String> {
     if let Some(raw_inst) = requested_instance.map(str::trim).filter(|s| !s.is_empty()) {
         let up_req = raw_inst.to_ascii_uppercase();
         let pair = extract_vid_pid_from_instance(raw_inst).or_else(|| vid.zip(pid));
-        let is_0416 = pair == Some((0x0416, 0x0602));
-        if is_0416 {
+        let is_0416_0602 = pair == Some((0x0416, 0x0602));
+        let is_0416_0601 = pair == Some((0x0416, 0x0601));
+        if is_0416_0602 || is_0416_0601 {
             let target_parent = if up_req.contains("&MI_") {
                 parent_of(raw_inst).unwrap_or_else(|| raw_inst.to_string())
             } else {
@@ -279,7 +292,13 @@ where
                 .iter()
                 .filter(|id| {
                     let up = id.to_ascii_uppercase();
-                    (up.contains("MI_03") || up.contains("MI_04"))
+                    let iface_match = if is_0416_0601 {
+                        // `0416:0601` (XFRB303): bind ONLY MI_03 to WinUSB; keep MI_00/01/02/04 on HidUsb.
+                        up.contains("MI_03")
+                    } else {
+                        up.contains("MI_03") || up.contains("MI_04")
+                    };
+                    iface_match
                         && (up == up_req
                             || parent_of(id)
                                 .is_some_and(|p| p.to_ascii_uppercase() == target_parent_up))
@@ -314,24 +333,49 @@ where
         if !best_effort {
             return Err("未指定目标 USB 设备，请在界面中选择具体遥控器或外接设备后再切换。".to_string());
         }
-        return select_takeover_targets(present_usb, None, Some(0x0416), Some(0x0602), true, parent_of);
+        let res_0602 = select_takeover_targets_inner(
+            present_usb,
+            None,
+            Some(0x0416),
+            Some(0x0602),
+            true,
+            parent_of,
+        )?;
+        if !res_0602.0.is_empty() {
+            return Ok(res_0602);
+        }
+        return select_takeover_targets_inner(
+            present_usb,
+            None,
+            Some(0x0416),
+            Some(0x0601),
+            true,
+            parent_of,
+        );
     };
 
     let filter = format!("VID_{v:04X}&PID_{p:04X}");
-    let is_0416 = (v, p) == (0x0416, 0x0602);
+    let is_0416_0602 = (v, p) == (0x0416, 0x0602);
+    let is_0416_0601 = (v, p) == (0x0416, 0x0601);
     let matches: Vec<String> = present_usb
         .iter()
         .filter(|id| id.to_ascii_uppercase().contains(&filter))
         .cloned()
         .collect();
 
-    let candidates: Vec<String> = if is_0416 {
+    let candidates: Vec<String> = if is_0416_0602 {
         matches
             .into_iter()
             .filter(|id| {
                 let up = id.to_ascii_uppercase();
                 up.contains("MI_03") || up.contains("MI_04")
             })
+            .collect()
+    } else if is_0416_0601 {
+        // `0416:0601` (XFRB303): bind ONLY MI_03 to WinUSB; keep MI_00/01/02/04 on HidUsb!
+        matches
+            .into_iter()
+            .filter(|id| id.to_ascii_uppercase().contains("MI_03"))
             .collect()
     } else {
         let has_mi = matches
@@ -1411,6 +1455,26 @@ mod tests {
         assert!(is_known_bt_dongle(0x0BDA, 0xB761));
         assert!(is_known_bt_dongle(0x0BDA, 0x8771));
         assert!(!is_known_bt_dongle(0x0416, 0x0602));
+
+        // 8. `0416:0601` (XFRB303) MUST bind ONLY MI_03 (keeping MI_00/01/02/04 on HidUsb for regular keys)
+        let present_0601 = vec![
+            "USB\\VID_0416&PID_0601&MI_00\\X0".to_string(),
+            "USB\\VID_0416&PID_0601&MI_01\\X1".to_string(),
+            "USB\\VID_0416&PID_0601&MI_02\\X2".to_string(),
+            "USB\\VID_0416&PID_0601&MI_03\\X3".to_string(),
+            "USB\\VID_0416&PID_0601&MI_04\\X4".to_string(),
+        ];
+        let (targets_0601, pair_0601) = select_takeover_targets(
+            &present_0601,
+            None,
+            Some(0x0416),
+            Some(0x0601),
+            false,
+            |_| Some("USB\\VID_0416&PID_0601\\XFDA200_A".to_string()),
+        )
+        .unwrap();
+        assert_eq!(pair_0601, Some((0x0416, 0x0601)));
+        assert_eq!(targets_0601, vec!["USB\\VID_0416&PID_0601&MI_03\\X3".to_string()]);
     }
 
     #[test]

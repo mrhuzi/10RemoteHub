@@ -56,11 +56,11 @@ Users obtain diagnostics from **General Settings → Copy Diagnostics for AI**. 
 
 If the user's **Copy Help Request for AI** already contains `Remote Category: Category N` (or `遥控器类型：第 N 类`), use it directly. Otherwise ask the questions below **one at a time**. See [docs/REMOTE-TYPES.en.md](docs/REMOTE-TYPES.en.md) for the full test matrix.
 
-1. **Does the remote come with a small USB 2.4G receiver plugged into the PC?** Yes → **Category 1: 2.4G Receiver Remote** (e.g., `0416:0602` carrier set-top box remote).
+1. **Does the remote come with a small USB 2.4G receiver plugged into the PC?** Yes → **Category 1: 2.4G Receiver Remote** (e.g., `0416:0602` carrier set-top box remote; `0416:0601` / `XFDA200_A` is also supported, binds WinUSB on `MI_03` only on Windows, and requires the 2.4G receiver for voice because its BLE side has no notify/audio channel).
 2. **Can it pair in system Bluetooth?** Cannot pair, OR pairs but the device picker reports the OS rejected its HID service (Windows Device Manager Code 10) → **Category 4: USB Bluetooth Dongle Direct Remote** (e.g., `0416:0300` carrier BLE remote, `2717:32B8` Xiaomi Universal Remote — `2717:32B8` pairs for keys, but needs direct dongle mode for full remote-mic audio).
 3. **After pairing, during the press-test, does every key respond?** Every key responds → **Category 2: Standard Bluetooth Remote** (e.g., `620A:0407` air mouse). Only some keys respond (e.g., D-pad works but Back/Volume don't, or only Voice responds) → **Category 3: Partially-Read Bluetooth Remote** (e.g., `18D1:9450` Google Remote).
 
-Known IDs map directly: `0416:0602` → 1, `620A:0407` → 2, `18D1:9450` → 3, `0416:0300` & `2717:32B8` → 4.
+Known IDs map directly: `0416:0602` & `0416:0601` → 1, `620A:0407` → 2, `18D1:9450` → 3, `0416:0300` & `2717:32B8` → 4.
 
 When a user says "I plugged in a small USB dongle", clarify which kind: a **2.4G receiver** comes with and is paired to one specific remote (Category 1), whereas a **USB Bluetooth dongle** is a generic Bluetooth adapter for Category 3/4 remotes. They are not interchangeable.
 
@@ -99,6 +99,7 @@ Work from Step 1 downward; ask the user to verify one observable thing per step 
 3. Still no text with Remote Microphone → inspect `logs/voice.log` (Windows `%LOCALAPPDATA%\RemoteHub\logs`, macOS `~/Library/Application Support/RemoteHub/logs`, or **General Settings → Export Logs**):
    - `ble start … ble end … chunks=N audio_ms=M`: shows whether remote audio reached the app (`chunks=0` means link/permission issue).
    - `vmic take self_unmuted=… volume_restored=… held_others=… default_mic=…` (Windows): `self_unmuted>0` confirms the app automatically unmuted itself when an IME tried to mute CABLE Input; `default_mic=already_virtual_before_take` or `restore_failed` means the user should switch their Windows default mic back to their real microphone in Sound Settings.
+   - For `0416:0602` / `0416:0601` 2.4G receivers on Windows / Linux, also check `logs/usb-0416.log` (pipes, control frames, and command timing only — no audio payload; included automatically in **Export Logs**).
 4. Still unclear on Windows → enable **Voice Settings → Save Remote Mic Recording**, speak once, and compare the two WAV files (audio fed into virtual mic vs. audio received at CABLE Output). Also use **Check Virtual Mic** to verify the virtual audio path directly.
 
 **⑥ Phone QR Remote**
@@ -107,8 +108,20 @@ Work from Step 1 downward; ask the user to verify one observable thing per step 
 - Text sent from the phone does not appear: a "收到文字 N 个字" line means it reached the computer — make sure the cursor is in a text field; no such line means the phone is not connected (same Wi-Fi, firewall rule).
 
 **⑦ Updates**
-- "Please download manually from the Releases page" or a download timeout: usually GitHub downloads are blocked or slow (e.g. mainland China). From `1.0.0-rc.2` the app switches to backup download lines automatically; for older versions, download the new installer once from Releases and install it over the old one (settings are kept).
+- "Please download manually from the Releases page" or a download timeout: usually GitHub downloads are blocked or slow (e.g. mainland China). From `1.0.0-rc.2` the app switches to backup download lines automatically (prioritizing the official Cloudflare site before falling back to GitHub and mirrors); for older versions, download the new installer once from Releases and install it over the old one (settings are kept).
 - Android: **Settings → About & Updates** for a manual check; the first install asks you to allow "Install unknown apps" for this app (Xiaomi shows an extra risk confirmation).
+
+**⑧ Android Phones & Android TV / TV Boxes (Android 7.0+, 32-bit & 64-bit)**
+- **OS & ABI**: Supports Android 7.0 (API 24)+ and bundles both `arm64-v8a` (64-bit) and `armeabi-v7a` (32-bit) native libraries — many entry-level Android TVs and older TV boxes are 32-bit only and install the universal APK directly.
+- **Form-factor setup & zero-typing TV config**: First launch asks the user to confirm **Phone / Tablet** vs **Android TV / TV Box** (switchable anytime under **Settings → Device Form**, supporting phone-ROM TV boxes). TV mode shows a single-screen dashboard with a LAN QR code so any iPhone, Android phone, or PC browser can upload remote photos, capture real TV-attached remote keys live, pick installed TV apps, and edit Android/TV-pure WeChat Mini-Program panels — or push a full backup wirelessly from another Android phone.
+- **Stripped Android TV ROMs missing native Settings screens**: Many vendor-customized Android TVs strip standard Android settings activities (Accessibility, Bluetooth, Overlay, App Details, Unknown Sources → `No activity found`). The app falls back safely to vendor TV settings without crashing. When the TV UI provides no toggle for third-party Accessibility services, guide the user to enable it once over LAN/USB ADB.
+- **Always APPEND via ADB — never overwrite existing TV accessibility services**: Many TVs run built-in voice/assistant accessibility services. Read `enabled_accessibility_services` first and append `org.remotehub.android/org.remotehub.android.service.RemoteAccessibilityService` (colon-separated):
+
+```bash
+adb connect <TV_IP>:5555 && adb shell 'PREV=$(settings get secure enabled_accessibility_services); SVC=org.remotehub.android/org.remotehub.android.service.RemoteAccessibilityService; case ":$PREV:" in *":$SVC:"*) ;; *) [ -z "$PREV" ] || [ "$PREV" = "null" ] && NEW="$SVC" || NEW="$PREV:$SVC"; settings put secure enabled_accessibility_services "$NEW"; esac; settings put secure accessibility_enabled 1'
+```
+
+- **Low-RAM TVs (`ro.config.low_ram=true`, e.g. 1 GB RAM)**: Android blocks standard `SYSTEM_ALERT_WINDOW` overlay permission on low-RAM devices — **this is expected and harmless**. 10RemoteHub renders its virtual mouse, box navigation, and key-map HUD using `TYPE_ACCESSIBILITY_OVERLAY`, which works once Accessibility is enabled without needing standard overlay permission. If the TV's built-in cleaner stops background services, add 10RemoteHub to its allowlist.
 
 ## 6. Protocol Extensions (Developer Reference Only)
 

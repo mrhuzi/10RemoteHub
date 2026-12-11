@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp"
+    android:height="180dp"
+    android:viewportWidth="320"
+    android:viewportHeight="180">
+    <!-- Clean Apple-inspired Android TV Leanback banner (320x180) -->
+    <path
+        android:fillColor="#0F172A"
+        android:pathData="M0,0h320v180h-320z" />
+    <path
+        android:fillColor="#1E3A8A"
+        android:fillAlpha="0.32"
+        android:pathData="M210,-20 A110,110 0 1,0 320,130 L320,-20 Z" />
+    <path
+        android:fillColor="#0A84FF"
+        android:fillAlpha="0.22"
+        android:pathData="M24,140 A70,70 0 1,0 130,180 L0,180 Z" />
+    <!-- Minimal remote glyph on the left -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillAlpha="0.14"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3.5"
+        android:pathData="M62,40 L102,40 Q114,40 114,52 L114,128 Q114,140 102,140 L62,140 Q50,140 50,128 L50,52 Q50,40 62,40 Z" />
+    <path
+        android:fillColor="#0A84FF"
+        android:pathData="M82,64 A13,13 0 1,0 82,90 A13,13 0 1,0 82,64 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M71,106 A4,4 0 1,0 71,114 A4,4 0 1,0 71,106 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M93,106 A4,4 0 1,0 93,114 A4,4 0 1,0 93,106 Z" />
+    <path
+        android:fillColor="#93C5FD"
+        android:pathData="M71,122 A4,4 0 1,0 71,130 A4,4 0 1,0 71,122 Z" />
+    <path
+        android:fillColor="#93C5FD"
+        android:pathData="M93,122 A4,4 0 1,0 93,130 A4,4 0 1,0 93,122 Z" />
+    <!-- Wireless arcs & TV mark on the right -->
+    <path
+        android:strokeColor="#38BDF8"
+        android:strokeWidth="3.5"
+        android:strokeLineCap="round"
+        android:pathData="M142,72 Q154,90 142,108" />
+    <path
+        android:strokeColor="#0A84FF"
+        android:strokeWidth="3.5"
+        android:strokeLineCap="round"
+        android:pathData="M154,60 Q172,90 154,120" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillAlpha="0.12"
+        android:strokeColor="#E2E8F0"
+        android:strokeWidth="3.2"
+        android:pathData="M188,54 L274,54 Q282,54 282,62 L282,114 Q282,122 274,122 L188,122 Q180,122 180,114 L180,62 Q180,54 188,54 Z" />
+    <path
+        android:strokeColor="#E2E8F0"
+        android:strokeWidth="3.5"
+        android:strokeLineCap="round"
+        android:pathData="M214,134 L248,134" />
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M231,79 A9,9 0 1,0 231,97 A9,9 0 1,0 231,79 Z" />
+</vector>

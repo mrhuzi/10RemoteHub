@@ -271,6 +271,13 @@ export const SETTINGS_COPY = {
       "Displays a lightweight floating status and level bar while speaking; turn off for silent voice triggering."
     );
   },
+  get lowMemTitle() { return tr("关闭窗口时释放界面内存（省内存）", "Release UI Memory When Window Closes"); },
+  get lowMemDesc() {
+    return tr(
+      "关闭主窗口或浮窗闲置后销毁网页界面，仅保留轻量后台服务处理遥控器按键与语音（大幅降低常驻内存）；点托盘/菜单栏图标时自动重新打开，开机静默自启也不预建界面。",
+      "Destroys the WebView when closed or idle so only the lightweight background service stays resident for remotes and voice; clicking the tray/menu-bar icon recreates the UI on demand."
+    );
+  },
   get appLayersTitle() { return tr("按前台应用自动切换按键层", "Auto-Switch Key Layer by Foreground App"); },
   get appLayersDesc() {
     return tr(

@@ -12,7 +12,13 @@ use remotehub_core::model::{
     RawKeyPacket, Remote, RemoteLibrary, effective_button,
 };
 use remotehub_core::nine_key::PinyinDictionary;
-use remotehub_core::protocols::VoiceProtocolId;
+use remotehub_core::protocols::{
+    RECEIVER_0416_0601, VoiceProtocolId, is_usb_0416_receiver,
+};
+
+fn is_usb_0416_source_id(sid: &str) -> bool {
+    matches!(sid, "usb:0416:0602" | "usb:0416:0601")
+}
 use remotehub_core::source::{ChannelHealth, HealthCode, SourceEvent, SourceStatus, TransportKind};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -788,7 +794,7 @@ impl RuntimeEngine {
             return false;
         };
         if expected == "usb:0416:0602" {
-            return sid == "usb:0416:0602";
+            return is_usb_0416_source_id(sid);
         }
         if expected == "ble:dongle" {
             if sid == "ble:dongle" {
@@ -811,7 +817,7 @@ impl RuntimeEngine {
         if self.library.active_remote().is_none() {
             return true;
         }
-        if sid == "usb:0416:0602" {
+        if is_usb_0416_source_id(sid) {
             return self.active_remote_uses_0416();
         }
         if sid == "ble:dongle" || sid.starts_with("ble:") {
@@ -919,6 +925,13 @@ impl RuntimeEngine {
             if !merged.voice_ready() {
                 if let Some(v) = best_voice {
                     merged.voice = v.voice.clone();
+                } else if matches!(merged.voice, ChannelHealth::NotApplicable) {
+                    if let Some(&v_unavail) = pool
+                        .iter()
+                        .find(|st| matches!(st.voice, ChannelHealth::Unavailable { .. }))
+                    {
+                        merged.voice = v_unavail.voice.clone();
+                    }
                 }
             }
             return merged;
@@ -1220,11 +1233,11 @@ impl RuntimeEngine {
         }
         if let (Some(v), Some(p)) = (target.vendor, target.product) {
             if v != 0 || p != 0 {
-                if (v, p) == (0x0416, 0x0602) {
+                if is_usb_0416_receiver(v, p) {
                     if is_ble_source {
                         return false;
                     }
-                } else if source_id == Some("usb:0416:0602") {
+                } else if source_id.is_some_and(is_usb_0416_source_id) {
                     return false;
                 }
                 if let Some(pkt) = raw_packet {
@@ -1602,7 +1615,7 @@ impl RuntimeEngine {
                 };
                 // Detailed per-interface failures arrive via `SourceEvent::CollectorDiagnostic`;
                 // do not synthesize a bogus `interface=4` on generic StatusChanged transitions.
-                let diag_interface = if st.source_id == "usb:0416:0602"
+                let diag_interface = if is_usb_0416_source_id(&st.source_id)
                     && st.keys_ready()
                     && !st.voice_ready()
                 {
@@ -1754,6 +1767,11 @@ impl RuntimeEngine {
                 }
                 if let Some(remote) = self.library.active_remote().cloned() {
                     let usb_receiver = remote.voice_protocol == Some(VoiceProtocolId::Usb04160602);
+                    let is_0601 = source_id == Some("usb:0416:0601")
+                        || remote
+                            .connections
+                            .iter()
+                            .any(|c| (c.vendor, c.product) == RECEIVER_0416_0601);
                     if usb_receiver
                         && remote.supports_remote_mic()
                         && remote.voice.mic_source != MicSource::Remote
@@ -1763,6 +1781,7 @@ impl RuntimeEngine {
                         voice_cmd = Some(false);
                     }
                     if usb_receiver
+                        && !is_0601
                         && remote.voice.mic_source == MicSource::Remote
                         && remote.supports_remote_mic()
                         && !self.voice.is_active()
@@ -1775,12 +1794,14 @@ impl RuntimeEngine {
                             Some((now_ms.saturating_add(UNCLAIMED_USB_STREAM_MS), source_id.map(str::to_string)));
                     } else if remote.voice.mic_source == MicSource::Remote && remote.supports_remote_mic()
                     {
-                        // FIBER0D / ATV Voice send vendor voice-start directly when the physical
-                        // voice key is pressed (and suppress redundant HID voice key events).
-                        let hardware_key_direct = matches!(
-                            remote.voice_protocol,
-                            Some(VoiceProtocolId::Fiber0d | VoiceProtocolId::AtvVoice | VoiceProtocolId::HidMsbc)
-                        ) && self.voice_hardware_channel_ready(&remote, platform);
+                        // FIBER0D / ATV Voice / HID mSBC / 0416:0601 (XFRB303) send vendor
+                        // voice-start directly when the physical voice key is pressed.
+                        let hardware_key_direct = (is_0601
+                            || matches!(
+                                remote.voice_protocol,
+                                Some(VoiceProtocolId::Fiber0d | VoiceProtocolId::AtvVoice | VoiceProtocolId::HidMsbc)
+                            ))
+                            && self.voice_hardware_channel_ready(&remote, platform);
                         if !self.voice.is_active() {
                             self.voice_frames_sent = 0;
                             self.voice_last_pcm_ms = None;
@@ -3740,6 +3761,123 @@ mod tests {
             .active_app_layer(&remote, &profile)
             .expect("app layer configured for launcher exe should activate on *-app.exe");
         assert_eq!(layer.id, "wb");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn usb_0416_0601_windows_status_merge_and_direct_voice_start() {
+        use remotehub_core::model::{Connection, ConnectionTransport, VoiceConfig};
+
+        let tmp = std::env::temp_dir().join(format!("rh-0601-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mut eng = RuntimeEngine::new(tmp.clone(), None);
+        let plat = MockPlatform::default();
+
+        let mut voice = VoiceConfig::default();
+        voice.mic_source = MicSource::Remote;
+        let profile = Profile {
+            id: "p0601".into(),
+            name: "默认".into(),
+            vendor: 0x0416,
+            product: 0x0601,
+            image: String::new(),
+            version: 1,
+            buttons: Vec::new(),
+            app_layers: Vec::new(),
+        };
+        let remote = Remote {
+            id: "r0601".into(),
+            name: "0416:0601 测试".into(),
+            connections: vec![Connection {
+                transport: ConnectionTransport::Usb,
+                vendor: 0x0416,
+                product: 0x0601,
+                units: Vec::new(),
+                vendor_id_source: None,
+            }],
+            voice_protocol: Some(VoiceProtocolId::Usb04160602),
+            active_profile_id: "p0601".into(),
+            voice,
+            profiles: vec![profile],
+        };
+        eng.library.remotes = vec![remote];
+        eng.library.active = "r0601".into();
+
+        // Windows Raw Input reports keys Ready while MI_03 is not yet on WinUSB.
+        eng.handle_source_event(
+            SourceEvent::StatusChanged(SourceStatus {
+                source_id: "win:raw_input".into(),
+                transport: TransportKind::OsHid,
+                keys: ChannelHealth::Ready,
+                voice: ChannelHealth::NotApplicable,
+                exclusive_keys: false,
+            }),
+            100,
+            &plat,
+        );
+        eng.handle_source_event_from(
+            Some("usb:0416:0601"),
+            SourceEvent::StatusChanged(SourceStatus {
+                source_id: "usb:0416:0601".into(),
+                transport: TransportKind::UsbDirect,
+                keys: ChannelHealth::NotApplicable,
+                voice: ChannelHealth::Unavailable {
+                    code: HealthCode::DriverInterfaceInactive,
+                    hint: "MI_03 needs WinUSB".into(),
+                },
+                exclusive_keys: false,
+            }),
+            200,
+            &plat,
+        );
+        assert!(eng.status.keys_ready(), "regular keys stay ready via Raw Input");
+        assert!(
+            matches!(
+                eng.status.voice,
+                ChannelHealth::Unavailable {
+                    code: HealthCode::DriverInterfaceInactive,
+                    ..
+                }
+            ),
+            "unavailable MI_03 voice status must surface instead of being hidden as NotApplicable"
+        );
+
+        // Once MI_03 is claimed on WinUSB, both keys and voice are Ready.
+        eng.handle_source_event_from(
+            Some("usb:0416:0601"),
+            SourceEvent::StatusChanged(SourceStatus {
+                source_id: "usb:0416:0601".into(),
+                transport: TransportKind::UsbDirect,
+                keys: ChannelHealth::NotApplicable,
+                voice: ChannelHealth::Ready,
+                exclusive_keys: false,
+            }),
+            300,
+            &plat,
+        );
+        assert!(eng.status.keys_ready());
+        assert!(eng.status.voice_ready());
+
+        // Pressing the physical voice key emits `VoiceStart` directly without a separate HID key.
+        let (_cmd, _notes) = eng.handle_source_event_from(
+            Some("usb:0416:0601"),
+            SourceEvent::VoiceStart,
+            400,
+            &plat,
+        );
+        assert!(
+            eng.voice.is_active(),
+            "0416:0601 VoiceStart must open remote dictation directly without waiting for hid:7:62"
+        );
+        let _ = eng.handle_source_event_from(
+            Some("usb:0416:0601"),
+            SourceEvent::VoiceEnd,
+            900,
+            &plat,
+        );
+        // Drain tail buffer so trailing syllables finish cleanly.
+        let _ = eng.tick(2500, &plat);
+        assert!(!eng.voice.is_active());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

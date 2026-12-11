@@ -82,7 +82,25 @@ class LocalMobileCoreBridge : MobileCoreBridge {
         }
     }
 
-    override fun usb0416ReadyFrame(): ByteArray = byteArrayOf(0x03, 0x01)
+    private var usb0416ProductId: Int = 0x0602
+
+    override fun initUsb0416(productId: Int) {
+        synchronized(lock) {
+            usb0416ProductId = productId
+        }
+    }
+
+    override fun usb0416ReadyFrame(): ByteArray =
+        ByteArray(64).apply {
+            this[0] = 0x01
+            if (usb0416ProductId == 0x0601) {
+                this[1] = 0x07
+                this[2] = 0x05
+            } else {
+                this[1] = 0x08
+                this[2] = 0x01
+            }
+        }
 
     override fun feedUsb0416Voice(packet: ByteArray, nowMs: Long): CoreFrameOutput = CoreFrameOutput()
 

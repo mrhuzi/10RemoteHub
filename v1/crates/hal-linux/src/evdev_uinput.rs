@@ -221,6 +221,9 @@ pub fn generate_udev_rules() -> &'static str {
         "SUBSYSTEM==\"usb\", ATTR{idVendor}==\"0416\", ATTR{idProduct}==\"0602\", MODE=\"0660\", TAG+=\"uaccess\"\n",
         "SUBSYSTEM==\"hidraw\", ATTRS{idVendor}==\"0416\", ATTRS{idProduct}==\"0602\", MODE=\"0660\", TAG+=\"uaccess\"\n",
         "SUBSYSTEM==\"input\", ATTRS{idVendor}==\"0416\", ATTRS{idProduct}==\"0602\", MODE=\"0660\", TAG+=\"uaccess\"\n",
+        "SUBSYSTEM==\"usb\", ATTR{idVendor}==\"0416\", ATTR{idProduct}==\"0601\", MODE=\"0660\", TAG+=\"uaccess\"\n",
+        "SUBSYSTEM==\"hidraw\", ATTRS{idVendor}==\"0416\", ATTRS{idProduct}==\"0601\", MODE=\"0660\", TAG+=\"uaccess\"\n",
+        "SUBSYSTEM==\"input\", ATTRS{idVendor}==\"0416\", ATTRS{idProduct}==\"0601\", MODE=\"0660\", TAG+=\"uaccess\"\n",
         "# External USB Bluetooth dongles for direct BLE remote connection\n",
         "SUBSYSTEM==\"usb\", ATTR{idVendor}==\"0bda\", ATTR{idProduct}==\"8771\", MODE=\"0660\", TAG+=\"uaccess\"\n",
         "SUBSYSTEM==\"usb\", ATTR{idVendor}==\"0bda\", ATTR{idProduct}==\"b761\", MODE=\"0660\", TAG+=\"uaccess\"\n",
@@ -325,8 +328,8 @@ pub fn enumerate_linux_hid_devices() -> Vec<DetectedDevice> {
                 },
                 transport,
                 vendor_id_source: None,
-                voice_protocol: ((d.vendor, d.product) == (0x0416, 0x0602))
-                    .then(|| "usb_0416".to_string()),
+                voice_protocol: remotehub_core::protocols::is_usb_0416_receiver(d.vendor, d.product)
+                    .then(|| "usb-0416-0602".to_string()),
                 exclusive_ready: d.readable,
                 needs_takeover: !d.readable,
                 instance_id: Some(d.event_path.to_string_lossy().into_owned()),

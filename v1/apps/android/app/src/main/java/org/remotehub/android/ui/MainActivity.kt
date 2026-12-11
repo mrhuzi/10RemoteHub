@@ -37,6 +37,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -46,6 +47,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -96,6 +98,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
@@ -110,7 +113,9 @@ import org.remotehub.android.core.AppUpdater
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.remotehub.android.core.AndroidActionSpec
 import org.remotehub.android.core.AndroidAppLayer
+import org.remotehub.android.core.AndroidConfigBackup
 import org.remotehub.android.core.AndroidGestureSlot
+import org.remotehub.android.core.AndroidHoldPointPolicy
 import org.remotehub.android.core.AndroidKeyAction
 import org.remotehub.android.core.AndroidKeyBinding
 import org.remotehub.android.core.AndroidKeyCatalog
@@ -118,9 +123,16 @@ import org.remotehub.android.core.AndroidRemotePhotoStore
 import org.remotehub.android.core.UiElementSelector
 import org.remotehub.android.core.AndroidRemoteProfile
 import org.remotehub.android.core.AndroidSessionUiState
+import org.remotehub.android.core.BackupImportMode
 import org.remotehub.android.core.BondedBtItem
+import org.remotehub.android.core.DeviceFormMode
+import org.remotehub.android.core.LocalAdbActivator
 import org.remotehub.android.core.RemoteSessionController
 import org.remotehub.android.core.RemoteSessionRuntime
+import org.remotehub.android.core.buildSafeAdbEnableAccessibilityCommand
+import org.remotehub.android.core.openDeviceSystemSettings
+import org.remotehub.android.core.openSettingsSafely
+import org.remotehub.android.core.tryOpenNativeAccessibilitySettings
 import org.remotehub.android.service.RemoteAccessibilityService
 import java.io.File
 import java.util.UUID
@@ -131,7 +143,7 @@ import kotlinx.coroutines.withContext
 /**
  * Semantic design tokens aligned with 10RemoteHub brand & WCAG AA contrast (>= 4.5:1).
  */
-private object RhTokens {
+internal object RhTokens {
     val Canvas get() = rh(0xFFFFFFFF, 0xFF1C1C1E)
     val GroupedBg get() = rh(0xFFF5F6F8, 0xFF000000)
     val SubtleFill get() = rh(0xFFF3F4F6, 0xFF2C2C2E)
@@ -225,6 +237,35 @@ class MainActivity : ComponentActivity() {
                 }
                 val displayName = resolveDisplayName(uri)
                 pickedFileFlow.value = uri.toString() to displayName
+            }
+        }
+
+    private var pendingBackupImportMode: BackupImportMode = BackupImportMode.MERGE
+
+    private val exportBackupLauncher =
+        registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+            if (uri != null) {
+                session.exportBackupToUri(uri) { res ->
+                    val text = res.fold(
+                        onSuccess = { it },
+                        onFailure = { "导出失败：${it.message ?: "未知错误"}" },
+                    )
+                    android.widget.Toast.makeText(this, text, android.widget.Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+
+    private val importBackupLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) {
+                val mode = pendingBackupImportMode
+                session.importBackupFromUri(uri, mode) { res ->
+                    val text = res.fold(
+                        onSuccess = { it },
+                        onFailure = { "导入失败：${it.message ?: "未知错误"}" },
+                    )
+                    android.widget.Toast.makeText(this, text, android.widget.Toast.LENGTH_LONG).show()
+                }
             }
         }
 
@@ -423,37 +464,52 @@ class MainActivity : ComponentActivity() {
                         session.upsertLayerOverride(layerId, bindingId, s, d, l)
                     },
                     onToggleRemapping = { session.setRemappingEnabled(it) },
+                    onToggleAutoStartOnBoot = { session.setAutoStartOnBoot(it) },
+                    onTryLocalAdbAccessibility = { onDone -> session.enableAccessibilityViaLocalAdbAsync(onDone) },
+                    onOpenDeviceSystemSettings = { openDeviceSystemSettings(this) },
                     onToggleRoot = { session.toggleRootEnhancedMode(it) },
                     onToggleCursorMode = { session.toggleCursorModeFromUi() },
                     onToggleBoxNavMode = { session.toggleBoxNavModeFromUi() },
                     onSetCursorSpeedLevel = { session.setCursorSpeedLevel(it) },
-                    onOpenBluetoothSettings = { startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS)) },
-                    onOpenAccessibilitySettings = { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) },
+                    onOpenBluetoothSettings = {
+                        openSettingsSafely(
+                            context = this,
+                            primaryIntent = Intent(Settings.ACTION_BLUETOOTH_SETTINGS),
+                            fallbackToast = "当前电视精简了原生蓝牙页，已尝试打开电视设置（也可在电视系统设置里手动配对蓝牙）。",
+                        )
+                    },
+                    onOpenAccessibilitySettings = {
+                        tryOpenNativeAccessibilitySettings(this)
+                    },
                     onRequestIgnoreBatteryOptimizations = {
                         val intent = Intent(
                             Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
                             Uri.parse("package:$packageName"),
                         )
-                        runCatching { startActivity(intent) }.onFailure {
-                            startActivity(
-                                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                                    data = Uri.parse("package:$packageName")
-                                }
-                            )
+                        val appDetails = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                            data = Uri.parse("package:$packageName")
                         }
+                        openSettingsSafely(
+                            context = this,
+                            primaryIntent = intent,
+                            secondaryIntents = listOf(appDetails),
+                            fallbackToast = "当前设备精简了电池优化设置页，请在系统管家/省电设置中放行 10RemoteHub。",
+                        )
                     },
                     onRequestOverlayPermission = {
                         val intent = Intent(
                             Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                             Uri.parse("package:$packageName"),
                         )
-                        runCatching { startActivity(intent) }.onFailure {
-                            startActivity(
-                                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                                    data = Uri.parse("package:$packageName")
-                                }
-                            )
+                        val appDetails = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                            data = Uri.parse("package:$packageName")
                         }
+                        openSettingsSafely(
+                            context = this,
+                            primaryIntent = intent,
+                            secondaryIntents = listOf(appDetails),
+                            fallbackToast = "低内存电视可能禁用了普通悬浮窗权限；无需担心，虚拟鼠标/框选导航走无障碍浮层，只要开了无障碍即可使用。",
+                        )
                     },
                     onToggleHudPreview = { session.toggleHudFromUi() },
                     onOpenOemSpecialPermissions = { brand ->
@@ -469,15 +525,52 @@ class MainActivity : ComponentActivity() {
                                 data = Uri.parse("package:$packageName")
                             }
                         }
-                        runCatching { startActivity(intent) }
-                    },
-                    onOpenAppDetailsSettings = {
-                        startActivity(
-                            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                                data = Uri.parse("package:$packageName")
-                            }
+                        openSettingsSafely(
+                            context = this,
+                            primaryIntent = intent,
+                            fallbackToast = "当前设备不支持跳转通知设置页。",
                         )
                     },
+                    onOpenAppDetailsSettings = {
+                        openSettingsSafely(
+                            context = this,
+                            primaryIntent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                data = Uri.parse("package:$packageName")
+                            },
+                            fallbackToast = "当前电视精简了应用详情页，已尝试打开电视设置。",
+                        )
+                    },
+                    onTogglePhoneRemote = { session.setPhoneRemoteEnabled(it) },
+                    onRegeneratePhoneToken = { session.regeneratePhoneRemoteToken() },
+                    onDisconnectAllPhoneClients = { session.disconnectAllPhoneRemoteClients() },
+                    onRefreshPhoneRemoteStatus = { session.refreshPhoneRemoteStatus() },
+                    onExportBackupFile = {
+                        runCatching {
+                            exportBackupLauncher.launch(AndroidConfigBackup.suggestedFileName())
+                        }.onFailure {
+                            android.widget.Toast.makeText(
+                                this,
+                                "当前设备没有系统文件选择器，请在「扫码遥控」开启局域网服务后用手机浏览器下载备份。",
+                                android.widget.Toast.LENGTH_LONG,
+                            ).show()
+                        }
+                    },
+                    onImportBackupFile = { mode ->
+                        pendingBackupImportMode = mode
+                        runCatching {
+                            importBackupLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                        }.onFailure {
+                            android.widget.Toast.makeText(
+                                this,
+                                "当前设备没有系统文件选择器，请在「扫码遥控」开启局域网服务，用另一台手机直接推送配置过来。",
+                                android.widget.Toast.LENGTH_LONG,
+                            ).show()
+                        }
+                    },
+                    onPushBackupToLan = { rawAddr, rawToken, mode, onDone ->
+                        session.pushBackupToLanDevice(rawAddr, rawToken, mode, onDone)
+                    },
+                    onSetDeviceFormMode = { session.setDeviceFormMode(it) },
                 )
             }
         }
@@ -486,13 +579,22 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         session.refreshSystemStates()
+        session.refreshPhoneRemoteStatus()
     }
 
+    @android.annotation.SuppressLint("RestrictedApi")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (::session.isInitialized && session.onForegroundKeyEvent(event)) {
             return true
         }
         return super.dispatchKeyEvent(event)
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (::session.isInitialized && level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            session.trimMemoryCaches()
+        }
     }
 
     override fun onDestroy() {
@@ -570,6 +672,7 @@ class MainActivity : ComponentActivity() {
 private enum class NavTab(val label: String) {
     MAPPING("按键"),
     REMOTES("遥控器"),
+    PHONE_REMOTE("扫码遥控"),
     SETTINGS("设置"),
 }
 
@@ -608,20 +711,41 @@ private fun RemoteHubApp(
     onDeleteAppLayer: (String) -> Unit,
     onUpsertLayerOverride: (String, String, AndroidActionSpec?, AndroidActionSpec?, AndroidActionSpec?) -> Unit,
     onToggleRemapping: (Boolean) -> Unit,
+    onToggleAutoStartOnBoot: (Boolean) -> Unit,
+    onTryLocalAdbAccessibility: ((LocalAdbActivator.ActivationOutcome) -> Unit) -> Unit,
+    onOpenDeviceSystemSettings: () -> Unit,
     onToggleRoot: (Boolean) -> Unit,
     onToggleCursorMode: () -> Boolean,
     onToggleBoxNavMode: () -> Boolean,
     onSetCursorSpeedLevel: (Int) -> Unit,
     onOpenBluetoothSettings: () -> Unit,
-    onOpenAccessibilitySettings: () -> Unit,
+    onOpenAccessibilitySettings: () -> Boolean,
     onRequestIgnoreBatteryOptimizations: () -> Unit,
     onRequestOverlayPermission: () -> Unit,
     onToggleHudPreview: () -> Boolean,
     onOpenOemSpecialPermissions: (AndroidOemBrand) -> Unit,
     onOpenNotificationSettings: () -> Unit,
     onOpenAppDetailsSettings: () -> Unit,
+    onTogglePhoneRemote: (Boolean) -> Unit,
+    onRegeneratePhoneToken: () -> Unit,
+    onDisconnectAllPhoneClients: () -> Unit,
+    onRefreshPhoneRemoteStatus: () -> Unit,
+    onExportBackupFile: () -> Unit,
+    onImportBackupFile: (BackupImportMode) -> Unit,
+    onPushBackupToLan: (rawAddr: String, rawToken: String, mode: BackupImportMode, onDone: (Result<String>) -> Unit) -> Unit,
+    onSetDeviceFormMode: (DeviceFormMode) -> Unit,
 ) {
+    if (state.needsDeviceRoleSetup) {
+        DeviceRoleSetupScreen(
+            autoDetectedTv = state.autoDetectedTv,
+            onConfirmMode = onSetDeviceFormMode,
+        )
+        return
+    }
+    val configuration = LocalConfiguration.current
+    val isWideLayout = state.isTvMode || configuration.screenWidthDp >= 720
     var selectedTab by remember { mutableIntStateOf(0) }
+    var tvSubPage by remember(state.isTvMode) { mutableStateOf("home") }
     var wizardOpen by remember { mutableStateOf(false) }
     var cropperOpen by remember { mutableStateOf(false) }
     var editingBinding by remember { mutableStateOf<AndroidKeyBinding?>(null) }
@@ -700,111 +824,226 @@ private fun RemoteHubApp(
         wizardOpen = true
     }
 
-    Scaffold(
-        containerColor = if (selectedTab == 0 && state.activeRemote == null) RhTokens.Canvas else RhTokens.GroupedBg,
-        bottomBar = {
-            CleanBottomNavBar(
-                selectedIndex = selectedTab,
-                onSelect = { idx ->
-                    selectedTab = idx
-                    if (idx != 0 && state.photoLearningMode) {
-                        onSetPhotoLearningMode(false)
+    val onSelectTab: (Int) -> Unit = { idx ->
+        selectedTab = idx
+        if (idx != 0 && state.photoLearningMode) {
+            onSetPhotoLearningMode(false)
+        }
+    }
+
+    val activeContent: @Composable () -> Unit = {
+        when (NavTab.entries[selectedTab]) {
+            NavTab.MAPPING -> MappingStageTab(
+                state = state,
+                pulseActive = pulseActive,
+                onStartAddRemote = openAddWizard,
+                onReplacePhotoByCamera = {
+                    onReplaceActivePhotoByCamera { shouldCrop -> cropperOpen = shouldCrop }
+                },
+                onReplacePhotoByGallery = {
+                    onReplaceActivePhotoByGallery { shouldCrop -> cropperOpen = shouldCrop }
+                },
+                onOpenCropper = { cropperOpen = true },
+                onMoveBindingPosition = onMoveBindingPosition,
+                onOpenRemoteSwitcher = { showRemoteSwitcher = true },
+                onSetEditingLayer = onSetEditingLayer,
+                onOpenAddAppLayer = {
+                    onRefreshInstalledApps()
+                    showAddAppLayerPicker = true
+                },
+                onDeleteAppLayer = onDeleteAppLayer,
+                onSetPhotoLearningMode = onSetPhotoLearningMode,
+                onSelectPhotoSpot = onSelectPhotoSpot,
+                onCancelPendingSpot = onCancelPendingSpot,
+                onEditBinding = {
+                    onRefreshInstalledApps()
+                    editingBinding = it
+                },
+                onOpenNoPhotoLearn = {
+                    onSetLearningMode(true)
+                    showNoPhotoLearnSheet = true
+                },
+                onOpenAccessibilityGuide = { showAccessibilityGuide = true },
+                onRequestIgnoreBatteryOptimizations = onRequestIgnoreBatteryOptimizations,
+                onRequestOverlayPermission = onRequestOverlayPermission,
+            )
+            NavTab.REMOTES -> RemotesTab(
+                state = state,
+                onStartAddRemote = openAddWizard,
+                onSelectRemote = {
+                    onSelectRemote(it)
+                    selectedTab = 0
+                },
+                onReconnectRemote = { remote ->
+                    if (remote.transport == "usb") {
+                        onConnectUsbOtg()
+                    } else if (remote.deviceAddress.isNotBlank()) {
+                        onConnectBtQuietly(remote.deviceAddress)
                     }
                 },
+                onDeleteRemote = onDeleteRemote,
+                onOpenPhoneRemoteTab = { selectedTab = NavTab.PHONE_REMOTE.ordinal },
             )
-        },
-    ) { innerPadding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .statusBarsPadding()
-                .padding(bottom = innerPadding.calculateBottomPadding()),
+            NavTab.PHONE_REMOTE -> PhoneRemoteControlTab(
+                state = state,
+                isWideLayout = isWideLayout,
+                onToggleEnabled = onTogglePhoneRemote,
+                onRegenerateToken = onRegeneratePhoneToken,
+                onDisconnectAll = onDisconnectAllPhoneClients,
+                onRefreshStatus = onRefreshPhoneRemoteStatus,
+                onOpenAccessibilityGuide = { showAccessibilityGuide = true },
+            )
+            NavTab.SETTINGS -> SettingsTab(
+                state = state,
+                onToggleRemapping = onToggleRemapping,
+                onToggleAutoStartOnBoot = onToggleAutoStartOnBoot,
+                onToggleRoot = onToggleRoot,
+                onSetCursorSpeedLevel = onSetCursorSpeedLevel,
+                onOpenAccessibilityGuide = { showAccessibilityGuide = true },
+                onRequestIgnoreBatteryOptimizations = onRequestIgnoreBatteryOptimizations,
+                onRequestOverlayPermission = onRequestOverlayPermission,
+                onOpenOemSpecialPermissions = onOpenOemSpecialPermissions,
+                onOpenNotificationSettings = onOpenNotificationSettings,
+                onOpenOemPermissionGuide = { showOemPermissionGuide = true },
+                onOpenAppDetailsSettings = onOpenAppDetailsSettings,
+                onExportBackupFile = onExportBackupFile,
+                onImportBackupFile = onImportBackupFile,
+                onPushBackupToLan = onPushBackupToLan,
+                onSetDeviceFormMode = onSetDeviceFormMode,
+                onOpenPhoneRemoteTab = { onSelectTab(NavTab.PHONE_REMOTE.ordinal) },
+            )
+        }
+    }
+
+    if (state.isTvMode) {
+        when (tvSubPage) {
+            "home" -> TvMinimalDashboard(
+                state = state,
+                onTogglePhoneRemote = onTogglePhoneRemote,
+                onRegenerateToken = onRegeneratePhoneToken,
+                onRefreshPhoneRemoteStatus = onRefreshPhoneRemoteStatus,
+                onToggleRemapping = onToggleRemapping,
+                onSelectRemote = onSelectRemote,
+                onOpenAccessibilityGuide = { showAccessibilityGuide = true },
+                onOpenBluetoothSettings = onOpenBluetoothSettings,
+                onOpenMiniProgramControl = { tvSubPage = "miniprogram" },
+                onOpenLocalSettings = { tvSubPage = "settings" },
+                onSwitchToPhoneMode = { onSetDeviceFormMode(DeviceFormMode.PHONE) },
+            )
+            "miniprogram" -> Surface(modifier = Modifier.fillMaxSize(), color = RhTokens.GroupedBg) {
+                Column(modifier = Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(RhTokens.Canvas)
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        OutlinedButton(
+                            onClick = { tvSubPage = "home" },
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp)),
+                        ) {
+                            Text("← 返回电视主页", fontSize = 13.sp)
+                        }
+                    }
+                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                        PhoneRemoteControlTab(
+                            state = state,
+                            isWideLayout = isWideLayout,
+                            onToggleEnabled = onTogglePhoneRemote,
+                            onRegenerateToken = onRegeneratePhoneToken,
+                            onDisconnectAll = onDisconnectAllPhoneClients,
+                            onRefreshStatus = onRefreshPhoneRemoteStatus,
+                            onOpenAccessibilityGuide = { showAccessibilityGuide = true },
+                        )
+                    }
+                }
+            }
+            else -> Surface(modifier = Modifier.fillMaxSize(), color = RhTokens.GroupedBg) {
+                Column(modifier = Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(RhTokens.Canvas)
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        OutlinedButton(
+                            onClick = { tvSubPage = "home" },
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp)),
+                        ) {
+                            Text("← 返回电视主页", fontSize = 13.sp)
+                        }
+                    }
+                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                        SettingsTab(
+                            state = state,
+                            onToggleRemapping = onToggleRemapping,
+                            onToggleAutoStartOnBoot = onToggleAutoStartOnBoot,
+                            onToggleRoot = onToggleRoot,
+                            onSetCursorSpeedLevel = onSetCursorSpeedLevel,
+                            onOpenAccessibilityGuide = { showAccessibilityGuide = true },
+                            onRequestIgnoreBatteryOptimizations = onRequestIgnoreBatteryOptimizations,
+                            onRequestOverlayPermission = onRequestOverlayPermission,
+                            onOpenOemSpecialPermissions = onOpenOemSpecialPermissions,
+                            onOpenNotificationSettings = onOpenNotificationSettings,
+                            onOpenOemPermissionGuide = { showOemPermissionGuide = true },
+                            onOpenAppDetailsSettings = onOpenAppDetailsSettings,
+                            onExportBackupFile = onExportBackupFile,
+                            onImportBackupFile = onImportBackupFile,
+                            onPushBackupToLan = onPushBackupToLan,
+                            onSetDeviceFormMode = onSetDeviceFormMode,
+                            onOpenPhoneRemoteTab = { tvSubPage = "miniprogram" },
+                        )
+                    }
+                }
+            }
+        }
+    } else if (isWideLayout) {
+        Surface(
+            modifier = Modifier.fillMaxSize(),
+            color = if (selectedTab == 0 && state.activeRemote == null) RhTokens.Canvas else RhTokens.GroupedBg,
         ) {
-            when (NavTab.entries[selectedTab]) {
-                NavTab.MAPPING -> MappingStageTab(
-                    state = state,
-                    pulseActive = pulseActive,
-                    onStartAddRemote = openAddWizard,
-                    onReplacePhotoByCamera = {
-                        onReplaceActivePhotoByCamera { shouldCrop -> cropperOpen = shouldCrop }
-                    },
-                    onReplacePhotoByGallery = {
-                        onReplaceActivePhotoByGallery { shouldCrop -> cropperOpen = shouldCrop }
-                    },
-                    onOpenCropper = { cropperOpen = true },
-                    onMoveBindingPosition = onMoveBindingPosition,
-                    onOpenRemoteSwitcher = { showRemoteSwitcher = true },
-                    onSetEditingLayer = onSetEditingLayer,
-                    onOpenAddAppLayer = {
-                        onRefreshInstalledApps()
-                        showAddAppLayerPicker = true
-                    },
-                    onDeleteAppLayer = onDeleteAppLayer,
-                    onSetPhotoLearningMode = onSetPhotoLearningMode,
-                    onSelectPhotoSpot = onSelectPhotoSpot,
-                    onCancelPendingSpot = onCancelPendingSpot,
-                    onEditBinding = {
-                        onRefreshInstalledApps()
-                        editingBinding = it
-                    },
-                    onOpenNoPhotoLearn = {
-                        onSetLearningMode(true)
-                        showNoPhotoLearnSheet = true
-                    },
-                    onOpenAccessibilityGuide = { showAccessibilityGuide = true },
-                    onRequestIgnoreBatteryOptimizations = onRequestIgnoreBatteryOptimizations,
-                    onRequestOverlayPermission = onRequestOverlayPermission,
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding(),
+            ) {
+                TvSideNavRail(
+                    selectedIndex = selectedTab,
+                    isTvMode = state.isTvMode,
+                    phoneRemoteRunning = state.phoneRemoteStatus.running,
+                    onSelect = onSelectTab,
                 )
-                NavTab.REMOTES -> RemotesTab(
-                    state = state,
-                    onStartAddRemote = openAddWizard,
-                    onSelectRemote = {
-                        onSelectRemote(it)
-                        selectedTab = 0
-                    },
-                    onReconnectRemote = { remote ->
-                        if (remote.transport == "usb") {
-                            onConnectUsbOtg()
-                        } else if (remote.deviceAddress.isNotBlank()) {
-                            onConnectBtQuietly(remote.deviceAddress)
-                        }
-                    },
-                    onDeleteRemote = onDeleteRemote,
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(),
+                ) {
+                    activeContent()
+                }
+            }
+        }
+    } else {
+        Scaffold(
+            containerColor = if (selectedTab == 0 && state.activeRemote == null) RhTokens.Canvas else RhTokens.GroupedBg,
+            bottomBar = {
+                CleanBottomNavBar(
+                    selectedIndex = selectedTab,
+                    onSelect = onSelectTab,
                 )
-                NavTab.SETTINGS -> SettingsTab(
-                    state = state,
-                    onToggleRemapping = onToggleRemapping,
-                    onToggleRoot = onToggleRoot,
-                    onToggleCursorMode = {
-                        if (!state.accessibilityEnabled) {
-                            showAccessibilityGuide = true
-                        } else {
-                            onToggleCursorMode()
-                        }
-                    },
-                    onToggleBoxNavMode = {
-                        if (!state.accessibilityEnabled) {
-                            showAccessibilityGuide = true
-                        } else {
-                            onToggleBoxNavMode()
-                        }
-                    },
-                    onSetCursorSpeedLevel = onSetCursorSpeedLevel,
-                    onOpenAccessibilityGuide = { showAccessibilityGuide = true },
-                    onRequestIgnoreBatteryOptimizations = onRequestIgnoreBatteryOptimizations,
-                    onRequestOverlayPermission = onRequestOverlayPermission,
-                    onToggleHudPreview = {
-                        if (!state.accessibilityEnabled) {
-                            showAccessibilityGuide = true
-                        } else {
-                            onToggleHudPreview()
-                        }
-                    },
-                    onOpenOemSpecialPermissions = onOpenOemSpecialPermissions,
-                    onOpenNotificationSettings = onOpenNotificationSettings,
-                    onOpenOemPermissionGuide = { showOemPermissionGuide = true },
-                    onOpenAppDetailsSettings = onOpenAppDetailsSettings,
-                )
+            },
+        ) { innerPadding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .padding(bottom = innerPadding.calculateBottomPadding()),
+            ) {
+                activeContent()
             }
         }
     }
@@ -812,11 +1051,16 @@ private fun RemoteHubApp(
     if (showAccessibilityGuide) {
         AccessibilityGuideSheet(
             alreadyEnabled = state.accessibilityEnabled,
+            isTvMode = state.isTvMode,
+            hostIp = state.phoneRemoteStatus.hostIp,
             onDismiss = { showAccessibilityGuide = false },
-            onGoAccessibility = {
-                showAccessibilityGuide = false
-                onOpenAccessibilitySettings()
+            onTryOpenNativeAccessibility = {
+                val opened = onOpenAccessibilitySettings()
+                if (opened) showAccessibilityGuide = false
+                opened
             },
+            onTryLocalAdbAccessibility = onTryLocalAdbAccessibility,
+            onOpenDeviceSystemSettings = onOpenDeviceSystemSettings,
             onGoAppDetails = {
                 showAccessibilityGuide = false
                 onOpenAppDetailsSettings()
@@ -831,7 +1075,12 @@ private fun RemoteHubApp(
             overlayPermissionGranted = state.overlayPermissionGranted,
             notificationsEnabled = state.notificationsEnabled,
             onDismiss = { showOemPermissionGuide = false },
-            onOpenAccessibility = { onOpenAccessibilitySettings() },
+            onOpenAccessibility = {
+                if (!onOpenAccessibilitySettings()) {
+                    showOemPermissionGuide = false
+                    showAccessibilityGuide = true
+                }
+            },
             onRequestBatteryOpt = { onRequestIgnoreBatteryOptimizations() },
             onRequestOverlay = { onRequestOverlayPermission() },
             onOpenNotificationSettings = { onOpenNotificationSettings() },
@@ -850,6 +1099,29 @@ private fun RemoteHubApp(
             onRequestPickFile = onRequestPickFile,
             onStartScreenPointPicker = onStartScreenPointPicker,
             onStartUiElementPicker = onStartUiElementPicker,
+            boxNavActive = state.boxNavModeActive,
+            cursorModeActive = state.cursorModeActive,
+            onTryBoxNav = {
+                if (!state.accessibilityEnabled) {
+                    showAccessibilityGuide = true
+                } else {
+                    onToggleBoxNavMode()
+                }
+            },
+            onTryCursorMode = {
+                if (!state.accessibilityEnabled) {
+                    showAccessibilityGuide = true
+                } else {
+                    onToggleCursorMode()
+                }
+            },
+            onTryHud = {
+                if (!state.accessibilityEnabled) {
+                    showAccessibilityGuide = true
+                } else {
+                    onToggleHudPreview()
+                }
+            },
             onDismiss = {
                 RemoteAccessibilityService.instance?.hidePointPickerOverlay()
                 RemoteAccessibilityService.instance?.hideUiElementPickerOverlay()
@@ -908,6 +1180,10 @@ private fun RemoteHubApp(
             onStartAddRemote = {
                 showRemoteSwitcher = false
                 openAddWizard()
+            },
+            onOpenPhoneRemoteTab = {
+                showRemoteSwitcher = false
+                selectedTab = NavTab.PHONE_REMOTE.ordinal
             },
         )
     }
@@ -1190,8 +1466,8 @@ private fun DeviceChoiceRow(title: String, subtitle: String, highlight: Boolean,
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable { onClick() }
-            .padding(vertical = 14.dp),
+            .tvFocusHighlight(RoundedCornerShape(10.dp)) { onClick() }
+            .padding(vertical = 14.dp, horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
@@ -1429,6 +1705,81 @@ private fun WizardStepCapturePhoto(
 /* ─────────────────────────── Bottom Navigation Bar ─────────────────────────── */
 
 @Composable
+private fun TvSideNavRail(
+    selectedIndex: Int,
+    isTvMode: Boolean,
+    phoneRemoteRunning: Boolean,
+    onSelect: (Int) -> Unit,
+) {
+    Surface(
+        color = RhTokens.Canvas,
+        modifier = Modifier.width(196.dp).fillMaxHeight(),
+    ) {
+        Row(modifier = Modifier.fillMaxSize()) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .padding(horizontal = 14.dp, vertical = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)) {
+                    Text(
+                        text = "10RemoteHub",
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = RhTokens.InkPrimary,
+                    )
+                    Text(
+                        text = if (isTvMode) "电视大屏模式" else "宽屏模式",
+                        fontSize = 11.5.sp,
+                        color = RhTokens.Accent,
+                    )
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                NavTab.entries.forEachIndexed { index, tab ->
+                    val selected = index == selectedIndex
+                    val tint = if (selected) RhTokens.Accent else RhTokens.InkSecondary
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (selected) RhTokens.AccentSoft else Color.Transparent)
+                            .tvFocusHighlight(RoundedCornerShape(12.dp)) { onSelect(index) }
+                            .padding(horizontal = 12.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        TabGlyph(tab = tab, tint = tint, selected = selected)
+                        Text(
+                            text = tab.label,
+                            fontSize = 15.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            color = if (selected) RhTokens.Accent else RhTokens.InkPrimary,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (tab == NavTab.PHONE_REMOTE && phoneRemoteRunning) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(RhTokens.Good),
+                            )
+                        }
+                    }
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .width(0.75.dp)
+                    .fillMaxHeight()
+                    .background(RhTokens.Divider),
+            )
+        }
+    }
+}
+
+@Composable
 private fun CleanBottomNavBar(selectedIndex: Int, onSelect: (Int) -> Unit) {
     Surface(color = RhTokens.Canvas) {
         Column(modifier = Modifier.fillMaxWidth().navigationBarsPadding()) {
@@ -1447,8 +1798,7 @@ private fun CleanBottomNavBar(selectedIndex: Int, onSelect: (Int) -> Unit) {
                     Column(
                         modifier = Modifier
                             .weight(1f)
-                            .clip(RoundedCornerShape(12.dp))
-                            .clickable { onSelect(index) }
+                            .tvFocusHighlight(RoundedCornerShape(12.dp)) { onSelect(index) }
                             .padding(vertical = 6.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(3.dp),
@@ -1494,6 +1844,17 @@ private fun TabGlyph(tab: NavTab, tint: Color, selected: Boolean) {
                 drawArc(color = tint, startAngle = 130f, sweepAngle = 100f, useCenter = false, topLeft = Offset(w * 0.22f, h * 0.22f), size = Size(w * 0.56f, h * 0.56f), style = stroke)
                 drawArc(color = tint, startAngle = -55f, sweepAngle = 110f, useCenter = false, topLeft = Offset(w * 0.06f, h * 0.06f), size = Size(w * 0.88f, h * 0.88f), style = stroke)
                 drawArc(color = tint, startAngle = 125f, sweepAngle = 110f, useCenter = false, topLeft = Offset(w * 0.06f, h * 0.06f), size = Size(w * 0.88f, h * 0.88f), style = stroke)
+            }
+            NavTab.PHONE_REMOTE -> {
+                drawRoundRect(
+                    color = tint,
+                    topLeft = Offset(w * 0.24f, h * 0.08f),
+                    size = Size(w * 0.52f, h * 0.84f),
+                    cornerRadius = CornerRadius(w * 0.14f),
+                    style = stroke,
+                )
+                drawLine(tint, Offset(w * 0.40f, h * 0.78f), Offset(w * 0.60f, h * 0.78f), strokeWidth = stroke.width, cap = StrokeCap.Round)
+                drawCircle(color = tint, radius = w * 0.08f, center = Offset(w * 0.50f, h * 0.42f), style = stroke)
             }
             NavTab.SETTINGS -> {
                 drawLine(tint, Offset(w * 0.12f, h * 0.30f), Offset(w * 0.88f, h * 0.30f), strokeWidth = stroke.width, cap = StrokeCap.Round)
@@ -2008,10 +2369,34 @@ private data class PreparedCalloutCard(
 private fun plainCalloutActionLabel(spec: AndroidActionSpec): String = when (spec.action) {
     AndroidKeyAction.NONE -> "未设置"
     AndroidKeyAction.PASSTHROUGH -> "保持手机默认"
-    AndroidKeyAction.SCROLL_UP -> "上滑上一条"
-    AndroidKeyAction.SCROLL_DOWN -> "下滑下一条"
-    AndroidKeyAction.SWIPE_LEFT -> "左滑下一张"
-    AndroidKeyAction.SWIPE_RIGHT -> "右滑上一张"
+    AndroidKeyAction.SCROLL_UP -> {
+        if (spec.param.isBlank()) "上滑上一条"
+        else {
+            val cfg = org.remotehub.android.core.AndroidSwipeConfig.parse(spec.action, spec.param)
+            if (cfg.noInertia) "上滑 ${cfg.distancePercent}%·稳滑" else "上滑 ${cfg.distancePercent}%"
+        }
+    }
+    AndroidKeyAction.SCROLL_DOWN -> {
+        if (spec.param.isBlank()) "下滑下一条"
+        else {
+            val cfg = org.remotehub.android.core.AndroidSwipeConfig.parse(spec.action, spec.param)
+            if (cfg.noInertia) "下滑 ${cfg.distancePercent}%·稳滑" else "下滑 ${cfg.distancePercent}%"
+        }
+    }
+    AndroidKeyAction.SWIPE_LEFT -> {
+        if (spec.param.isBlank()) "左滑下一张"
+        else {
+            val cfg = org.remotehub.android.core.AndroidSwipeConfig.parse(spec.action, spec.param)
+            if (cfg.noInertia) "左滑 ${cfg.distancePercent}%·稳滑" else "左滑 ${cfg.distancePercent}%"
+        }
+    }
+    AndroidKeyAction.SWIPE_RIGHT -> {
+        if (spec.param.isBlank()) "右滑上一张"
+        else {
+            val cfg = org.remotehub.android.core.AndroidSwipeConfig.parse(spec.action, spec.param)
+            if (cfg.noInertia) "右滑 ${cfg.distancePercent}%·稳滑" else "右滑 ${cfg.distancePercent}%"
+        }
+    }
     AndroidKeyAction.DOUBLE_TAP_LIKE -> "双击点赞"
     AndroidKeyAction.TAP_CENTER -> "暂停 / 播放"
     AndroidKeyAction.CLICK_UI_ELEMENT -> spec.paramLabel.ifBlank {
@@ -2438,10 +2823,10 @@ private fun RemotePhotoLeaderCalloutStage(
                 b.matchesKey(triggeredKeyCode ?: -1, triggeredScanCode ?: 0, triggeredTrigger.orEmpty())
 
             val rows = buildList {
-                if (effSingle.action == AndroidKeyAction.HOLD_POINT) {
+                if (AndroidHoldPointPolicy.isPhysicalSingleHold(effSingle)) {
                     add(
                         GestureCalloutRow(
-                            badge = if (effSingle.sendEnter) "点按" else "按住",
+                            badge = "按住",
                             badgeBg = rh(0xFFECFDF5, 0xFF12301B),
                             badgeFg = rh(0xFF047857, 0xFF30D158),
                             actionText = plainCalloutActionLabel(effSingle),
@@ -2901,7 +3286,10 @@ private fun RemotesTab(
     onSelectRemote: (String) -> Unit,
     onReconnectRemote: (AndroidRemoteProfile) -> Unit,
     onDeleteRemote: (String) -> Unit,
+    onOpenPhoneRemoteTab: () -> Unit,
 ) {
+    val pr = state.phoneRemoteStatus
+    val authedClients = pr.clients.filter { it.authed }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -2916,24 +3304,123 @@ private fun RemotesTab(
         ) {
             Text("遥控器", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = RhTokens.InkPrimary)
             Surface(shape = CircleShape, color = RhTokens.Accent, modifier = Modifier.clickable { onStartAddRemote() }) {
-                Text("+ 添加遥控器", modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp), fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                Text("+ 添加实体遥控器", modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp), fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
             }
         }
 
-        if (state.remotes.isEmpty()) {
-            Column(
-                modifier = Modifier.fillMaxWidth().padding(top = 72.dp, start = 16.dp, end = 16.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+        // WeChat Mini-Program virtual remote card (always visible alongside physical remotes, matching Desktop)
+        Text("微信扫码遥控（手机变遥控器）", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = RhTokens.InkSecondary, modifier = Modifier.padding(start = 6.dp))
+        GroupedListSurface {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .tvFocusHighlight(RoundedCornerShape(12.dp), onClick = onOpenPhoneRemoteTab)
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Text("还没有添加遥控器", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = RhTokens.InkPrimary)
+                Box(
+                    modifier = Modifier
+                        .size(width = 48.dp, height = 64.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (authedClients.isNotEmpty()) RhTokens.GoodSoft else RhTokens.AccentSoft)
+                        .border(
+                            0.75.dp,
+                            if (authedClients.isNotEmpty()) RhTokens.Good else RhTokens.Accent,
+                            RoundedCornerShape(10.dp),
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "微信\n扫码",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (authedClients.isNotEmpty()) RhTokens.Good else RhTokens.Accent,
+                        textAlign = TextAlign.Center,
+                        lineHeight = 16.sp,
+                    )
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f).padding(end = 8.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    when {
+                                        authedClients.isNotEmpty() -> RhTokens.Good
+                                        pr.running -> RhTokens.Accent
+                                        else -> RhTokens.Divider
+                                    }
+                                ),
+                        )
+                        Text(
+                            text = "飞鼠遥控器（微信小程序）",
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = RhTokens.InkPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        Text(
+                            text = when {
+                                authedClients.isNotEmpty() -> "已连 ${authedClients.size} 台"
+                                pr.running -> "等待扫码"
+                                else -> "未开启"
+                            },
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = when {
+                                authedClients.isNotEmpty() -> RhTokens.Good
+                                pr.running -> RhTokens.Accent
+                                else -> RhTokens.InkSecondary
+                            },
+                        )
+                    }
+                    Text(
+                        text = when {
+                            authedClients.isNotEmpty() -> "已连接 ${authedClients.joinToString("、") { it.peer }} · 触控板 / 飞鼠 / 打字"
+                            pr.running && pr.hostIp.isNotBlank() -> "运行中（${pr.hostIp}:${pr.port}）· 用另一台手机微信扫码即控"
+                            pr.running -> "服务已开启 · 连上 Wi-Fi 后即可扫码控制"
+                            else -> "无需实体遥控器 · 点此开启二维码让另一台手机来控"
+                        },
+                        fontSize = 13.sp,
+                        color = RhTokens.InkSecondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
                 Text(
-                    text = "点右上角「+ 添加遥控器」，按步骤选设备、测通信、拍张照就能开始用。",
-                    fontSize = 14.sp,
-                    color = RhTokens.InkSecondary,
-                    textAlign = TextAlign.Center,
-                    lineHeight = 20.sp,
+                    text = if (pr.running) "查看 ›" else "开启 ›",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = RhTokens.Accent,
                 )
+            }
+        }
+
+        Text("实体遥控器（${state.remotes.size}）", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = RhTokens.InkSecondary, modifier = Modifier.padding(start = 6.dp))
+        if (state.remotes.isEmpty()) {
+            GroupedListSurface {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 22.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text("还没有添加实体蓝牙 / USB 遥控器", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = RhTokens.InkPrimary)
+                    Text(
+                        text = "如果你有闲置蓝牙遥控器或 2.4G USB 接收器，点右上角「+ 添加实体遥控器」拍照录键即可。",
+                        fontSize = 13.sp,
+                        color = RhTokens.InkSecondary,
+                        textAlign = TextAlign.Center,
+                        lineHeight = 19.sp,
+                    )
+                }
             }
         } else {
             GroupedListSurface {
@@ -2945,7 +3432,7 @@ private fun RemotesTab(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { onSelectRemote(remote.id) }
+                            .tvFocusHighlight(RoundedCornerShape(12.dp)) { onSelectRemote(remote.id) }
                             .padding(horizontal = 16.dp, vertical = 14.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -3052,20 +3539,25 @@ private fun decodeThumb(path: String, maxSide: Int): android.graphics.Bitmap? {
 private fun SettingsTab(
     state: AndroidSessionUiState,
     onToggleRemapping: (Boolean) -> Unit,
+    onToggleAutoStartOnBoot: (Boolean) -> Unit,
     onToggleRoot: (Boolean) -> Unit,
-    onToggleCursorMode: () -> Unit,
-    onToggleBoxNavMode: () -> Unit,
     onSetCursorSpeedLevel: (Int) -> Unit,
     onOpenAccessibilityGuide: () -> Unit,
     onRequestIgnoreBatteryOptimizations: () -> Unit,
     onRequestOverlayPermission: () -> Unit,
-    onToggleHudPreview: () -> Unit,
     onOpenOemSpecialPermissions: (AndroidOemBrand) -> Unit,
     onOpenNotificationSettings: () -> Unit,
     onOpenOemPermissionGuide: () -> Unit,
     onOpenAppDetailsSettings: () -> Unit,
+    onExportBackupFile: () -> Unit,
+    onImportBackupFile: (BackupImportMode) -> Unit,
+    onPushBackupToLan: (rawAddr: String, rawToken: String, mode: BackupImportMode, onDone: (Result<String>) -> Unit) -> Unit,
+    onSetDeviceFormMode: (DeviceFormMode) -> Unit,
+    onOpenPhoneRemoteTab: () -> Unit,
 ) {
     val detectedBrand = remember { OemPermissionCatalog.detectBrand() }
+    var showImportModeDialog by remember { mutableStateOf(false) }
+    var showLanPushDialog by remember { mutableStateOf(false) }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -3079,9 +3571,16 @@ private fun SettingsTab(
             Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
                 SettingToggleRow(
                     title = "启用遥控器自定义按键",
-                    subtitle = "关闭后按键临时恢复手机默认行为",
+                    subtitle = "关闭后按键临时恢复系统默认行为",
                     checked = state.remappingEnabled,
                     onCheckedChange = onToggleRemapping,
+                )
+                HorizontalDivider(color = RhTokens.Divider, thickness = 0.75.dp)
+                SettingToggleRow(
+                    title = "开机自动启动",
+                    subtitle = "电视/手机重启后自动在后台拉起改键与扫码控服务（部分国产机型需在系统管家/电视卫士「自启动管理」中放行）",
+                    checked = state.autoStartOnBoot,
+                    onCheckedChange = onToggleAutoStartOnBoot,
                 )
             }
         }
@@ -3091,28 +3590,60 @@ private fun SettingsTab(
             AppearanceRow()
         }
 
-        Text("框选导航与虚拟鼠标", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = RhTokens.InkSecondary, modifier = Modifier.padding(start = 6.dp))
+        Text("设备形态", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = RhTokens.InkSecondary, modifier = Modifier.padding(start = 6.dp))
+        GroupedListSurface {
+            Column(
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = when (state.deviceFormMode) {
+                        DeviceFormMode.AUTO -> "自动识别（当前：${if (state.isTvMode) "电视 / 盒子模式" else "手机 / 平板模式"}）"
+                        DeviceFormMode.PHONE -> "当前：手机 / 平板完整界面"
+                        DeviceFormMode.TV -> "当前：电视 / 盒子极简大屏模式（手机浏览器扫码配遥控器）"
+                    },
+                    fontSize = 13.sp,
+                    color = RhTokens.InkSecondary,
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(RhTokens.SubtleFill)
+                        .padding(3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    DeviceFormMode.entries.forEach { mode ->
+                        val selected = state.deviceFormMode == mode
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (selected) rh(0xFFFFFFFF, 0xFF48484A) else Color.Transparent)
+                                .tvFocusHighlight(RoundedCornerShape(8.dp)) { onSetDeviceFormMode(mode) }
+                                .padding(vertical = 8.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = mode.label,
+                                fontSize = 13.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                color = if (selected) RhTokens.Accent else RhTokens.InkSecondary,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        Text("虚拟鼠标与多屏", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = RhTokens.InkSecondary, modifier = Modifier.padding(start = 6.dp))
         GroupedListSurface {
             Column(
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                SettingToggleRow(
-                    title = "屏幕框选导航（像电视盒子跳格子）",
-                    subtitle = "自动识别当前应用的所有卡片与按钮框 · 方向键跳格（触底自动翻页）· 确定点开 · 返回退出",
-                    checked = state.boxNavModeActive,
-                    onCheckedChange = { onToggleBoxNavMode() },
-                )
-                HorizontalDivider(color = RhTokens.Divider, thickness = 0.75.dp)
-                SettingToggleRow(
-                    title = "屏幕虚拟鼠标",
-                    subtitle = "方向键移动（长按加速）· 确定键点击 · 返回键退出；可在「按键」页绑到任意键一键开关",
-                    checked = state.cursorModeActive,
-                    onCheckedChange = { onToggleCursorMode() },
-                )
-                HorizontalDivider(color = RhTokens.Divider, thickness = 0.75.dp)
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("光标移动速度", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = RhTokens.InkPrimary)
+                    Text("虚拟鼠标移动速度", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = RhTokens.InkPrimary)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -3142,14 +3673,118 @@ private fun SettingsTab(
                         }
                     }
                 }
-                HorizontalDivider(color = RhTokens.Divider, thickness = 0.75.dp)
-                PermissionRow(
-                    title = "预览按键速查浮层（HUD）",
-                    subtitle = "随时浮在当前 App 上方查看「当前应用专属层 + 全局通用按键」；也可绑到遥控器键",
-                    ready = state.accessibilityEnabled,
-                    onClick = onToggleHudPreview,
-                )
+                if (RemoteAccessibilityService.supportsMultiDisplayControl) {
+                    HorizontalDivider(color = RhTokens.Divider, thickness = 0.75.dp)
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = "外接显示器 / DeX 桌面模式",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = RhTokens.InkPrimary,
+                        )
+                        Text(
+                            text = "已自动适配安卓 11+ 多屏控制：连上外接屏或进入桌面模式后，虚拟鼠标、框选导航、点击与滑动会自动跟随大屏。",
+                            fontSize = 12.sp,
+                            color = RhTokens.InkSecondary,
+                        )
+                    }
+                }
             }
+        }
+
+        Text("配置备份与迁移（手机传电视 / 换机）", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = RhTokens.InkSecondary, modifier = Modifier.padding(start = 6.dp))
+        GroupedListSurface {
+            Column(modifier = Modifier.padding(horizontal = 16.dp)) {
+                SettingActionRow(
+                    title = "无线推送配置到电视 / 另一台安卓",
+                    subtitle = "先在手机上配好遥控器（含照片和按键），再一键传给同一 Wi-Fi 下的电视或备用机，遥控器重新连过去就能直接用",
+                    actionText = "推送 ›",
+                    onClick = { showLanPushDialog = true },
+                )
+                HorizontalDivider(color = RhTokens.Divider, thickness = 0.75.dp)
+                SettingActionRow(
+                    title = "导出配置备份文件（.json）",
+                    subtitle = "打包本机全部 ${state.remotes.size} 只遥控器、应用专属层和按键照片（不含语音 API 密钥）",
+                    actionText = "导出 ›",
+                    onClick = onExportBackupFile,
+                )
+                HorizontalDivider(color = RhTokens.Divider, thickness = 0.75.dp)
+                SettingActionRow(
+                    title = "从备份文件导入配置",
+                    subtitle = "选择从其他手机导出的 .json 文件，支持保留本机合并或完全覆盖",
+                    actionText = "导入 ›",
+                    onClick = { showImportModeDialog = true },
+                )
+                if (state.isTvMode) {
+                    HorizontalDivider(color = RhTokens.Divider, thickness = 0.75.dp)
+                    SettingActionRow(
+                        title = "接收手机推送 / 网页后台管理",
+                        subtitle = if (state.phoneRemoteStatus.running && state.phoneRemoteStatus.hostIp.isNotBlank()) {
+                            "接收已开启 · ${state.phoneRemoteStatus.hostIp}:${state.phoneRemoteStatus.port} · 配对码 ${state.phoneRemoteStatus.token}"
+                        } else {
+                            "去「扫码遥控」开启局域网服务，即可让手机直接把配置推到这台电视"
+                        },
+                        actionText = if (state.phoneRemoteStatus.running) "已开启 ›" else "去开启 ›",
+                        actionColor = if (state.phoneRemoteStatus.running) RhTokens.Good else RhTokens.Accent,
+                        onClick = onOpenPhoneRemoteTab,
+                    )
+                }
+            }
+        }
+
+        if (showImportModeDialog) {
+            AlertDialog(
+                onDismissRequest = { showImportModeDialog = false },
+                containerColor = RhTokens.Canvas,
+                title = { Text("选择导入方式", fontWeight = FontWeight.Bold, color = RhTokens.InkPrimary) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = "同一只遥控器在手机配好后导到电视，无论是蓝牙重新配对还是插 USB 接收器，按键都能直接生效。",
+                            fontSize = 13.sp,
+                            color = RhTokens.InkSecondary,
+                        )
+                        Button(
+                            onClick = {
+                                showImportModeDialog = false
+                                onImportBackupFile(BackupImportMode.MERGE)
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = RhTokens.Accent),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("合并导入（推荐 · 保留本机已有）", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                showImportModeDialog = false
+                                onImportBackupFile(BackupImportMode.REPLACE)
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("完全覆盖本机配置", fontSize = 14.sp, color = RhTokens.Danger)
+                        }
+                    }
+                },
+                confirmButton = {},
+                dismissButton = {
+                    TextButton(onClick = { showImportModeDialog = false }) {
+                        Text("取消")
+                    }
+                },
+            )
+        }
+
+        if (showLanPushDialog) {
+            LanPushBackupDialog(
+                remoteCount = state.remotes.size,
+                onDismiss = { showLanPushDialog = false },
+                onPush = onPushBackupToLan,
+            )
         }
 
         Text("系统权限", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = RhTokens.InkSecondary, modifier = Modifier.padding(start = 6.dp))
@@ -3222,6 +3857,126 @@ private fun SettingsTab(
 
         UpdateSettingsSection()
     }
+}
+
+@Composable
+private fun LanPushBackupDialog(
+    remoteCount: Int,
+    onDismiss: () -> Unit,
+    onPush: (rawAddr: String, rawToken: String, mode: BackupImportMode, onDone: (Result<String>) -> Unit) -> Unit,
+) {
+    var address by remember { mutableStateOf("") }
+    var token by remember { mutableStateOf("") }
+    var mode by remember { mutableStateOf(BackupImportMode.MERGE) }
+    var sending by remember { mutableStateOf(false) }
+    var feedback by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
+
+    AlertDialog(
+        onDismissRequest = { if (!sending) onDismiss() },
+        containerColor = RhTokens.Canvas,
+        title = {
+            Text(
+                text = "无线推送配置到电视 / 另一台安卓",
+                fontWeight = FontWeight.Bold,
+                fontSize = 17.sp,
+                color = RhTokens.InkPrimary,
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = "将本机 $remoteCount 只遥控器（含按键照片和应用专属层）直接发给同一 Wi-Fi 下的电视或另一台安卓设备。先在目标设备打开「扫码遥控」开启局域网服务。",
+                    fontSize = 12.5.sp,
+                    color = RhTokens.InkSecondary,
+                )
+                OutlinedTextField(
+                    value = address,
+                    onValueChange = { address = it },
+                    label = { Text("目标地址（IP:端口 或完整链接）", fontSize = 12.sp) },
+                    placeholder = { Text("例如 192.168.1.20:8765", fontSize = 13.sp) },
+                    singleLine = true,
+                    enabled = !sending,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = token,
+                    onValueChange = { token = it },
+                    label = { Text("目标配对码（贴完整链接可留空）", fontSize = 12.sp) },
+                    placeholder = { Text("目标设备显示的 16 位配对码", fontSize = 13.sp) },
+                    singleLine = true,
+                    enabled = !sending,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(RhTokens.SubtleFill)
+                        .padding(3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    listOf(
+                        BackupImportMode.MERGE to "合并（推荐）",
+                        BackupImportMode.REPLACE to "完全覆盖",
+                    ).forEach { (itemMode, label) ->
+                        val selected = mode == itemMode
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (selected) rh(0xFFFFFFFF, 0xFF48484A) else Color.Transparent)
+                                .clickable(enabled = !sending) { mode = itemMode }
+                                .padding(vertical = 8.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = label,
+                                fontSize = 13.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                color = if (selected) RhTokens.Accent else RhTokens.InkSecondary,
+                            )
+                        }
+                    }
+                }
+                feedback?.let { (ok, msg) ->
+                    Text(
+                        text = msg,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = if (ok) RhTokens.Good else RhTokens.Danger,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = !sending && remoteCount > 0,
+                onClick = {
+                    sending = true
+                    feedback = null
+                    onPush(address, token, mode) { res ->
+                        sending = false
+                        feedback = res.fold(
+                            onSuccess = { true to "推送成功：$it" },
+                            onFailure = { false to (it.message ?: "推送失败") },
+                        )
+                    }
+                },
+                shape = RoundedCornerShape(10.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = RhTokens.Accent),
+            ) {
+                Text(if (sending) "发送中…" else "立即推送", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+            }
+        },
+        dismissButton = {
+            TextButton(enabled = !sending, onClick = onDismiss) {
+                Text("关闭")
+            }
+        },
+    )
 }
 
 /* ─────────────────────────── Other Sheets ─────────────────────────── */
@@ -3313,9 +4068,12 @@ private fun RemoteSwitcherSheet(
     onSelect: (String) -> Unit,
     onRenameActive: (String) -> Unit,
     onStartAddRemote: () -> Unit,
+    onOpenPhoneRemoteTab: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var renameInput by remember(state.activeRemote?.id) { mutableStateOf(state.activeRemote?.name.orEmpty()) }
+    val pr = state.phoneRemoteStatus
+    val authedClients = pr.clients.filter { it.authed }
 
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState, containerColor = RhTokens.Canvas) {
         Column(
@@ -3326,6 +4084,42 @@ private fun RemoteSwitcherSheet(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text("切换遥控器", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = RhTokens.InkPrimary)
+
+            // WeChat QR virtual remote quick entry
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(if (authedClients.isNotEmpty()) RhTokens.GoodSoft else RhTokens.SubtleFill)
+                    .clickable { onOpenPhoneRemoteTab() }
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                    Text(
+                        text = "微信扫码遥控（飞鼠遥控器）",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (authedClients.isNotEmpty()) RhTokens.Good else RhTokens.InkPrimary,
+                    )
+                    Text(
+                        text = when {
+                            authedClients.isNotEmpty() -> "已连接 ${authedClients.joinToString("、") { it.peer }}"
+                            pr.running -> "局域网等待扫码连接"
+                            else -> "点此开启微信扫码控本机"
+                        },
+                        fontSize = 12.sp,
+                        color = RhTokens.InkSecondary,
+                    )
+                }
+                Text(
+                    text = if (authedClients.isNotEmpty()) "已连 ${authedClients.size} 台 ›" else "查看 ›",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (authedClients.isNotEmpty()) RhTokens.Good else RhTokens.Accent,
+                )
+            }
 
             state.remotes.forEach { remote ->
                 val isActive = remote.id == state.activeRemote?.id
@@ -3400,11 +4194,21 @@ private fun RemoteSwitcherSheet(
 @Composable
 private fun AccessibilityGuideSheet(
     alreadyEnabled: Boolean,
+    isTvMode: Boolean = false,
+    hostIp: String = "",
     onDismiss: () -> Unit,
-    onGoAccessibility: () -> Unit,
+    onTryOpenNativeAccessibility: () -> Boolean,
+    onTryLocalAdbAccessibility: ((LocalAdbActivator.ActivationOutcome) -> Unit) -> Unit,
+    onOpenDeviceSystemSettings: () -> Unit,
     onGoAppDetails: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val adbCmd = remember(hostIp) { buildSafeAdbEnableAccessibilityCommand(hostIp) }
+    var nativeMissing by remember { mutableStateOf(false) }
+    var adbRunning by remember { mutableStateOf(false) }
+    var adbStatusMsg by remember { mutableStateOf<String?>(null) }
+    var adbStatusOk by remember { mutableStateOf(false) }
+
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState, containerColor = RhTokens.Canvas) {
         Column(
             modifier = Modifier
@@ -3412,7 +4216,7 @@ private fun AccessibilityGuideSheet(
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Text(
                 text = if (alreadyEnabled) "无障碍服务已开启" else "怎么开启遥控器按键接管",
@@ -3420,10 +4224,126 @@ private fun AccessibilityGuideSheet(
                 fontWeight = FontWeight.Bold,
                 color = RhTokens.InkPrimary,
             )
-            Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                OnboardingStepLine("1", "进入「已下载的应用」", "在系统无障碍页面里点「已下载的应用」（部分手机叫「已安装的服务」）。")
+
+            if (nativeMissing && !alreadyEnabled) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(RhTokens.WarnSoft)
+                        .border(1.5.dp, RhTokens.Warn, RoundedCornerShape(12.dp))
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "这台电视系统已精简掉原生「无障碍设置」页面，遥控器无法直接跳进去",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = RhTokens.Warn,
+                    )
+                    Text(
+                        text = "请改用下面两种方式开启（不会影响电视自带语音助手）：\n" +
+                            "1. 若电视已开启「网络 ADB 调试」，直接点下方绿色「本机一键开启」按钮（或用手机扫主页二维码在网页后台点一键开启），再在电视弹窗中点「允许」即可；\n" +
+                            "2. 或用手机扫主页二维码，在网页后台查看各品牌开启 ADB 的 3 步说明 / 复制安全一键命令。",
+                        fontSize = 13.sp,
+                        color = RhTokens.InkPrimary,
+                        lineHeight = 19.sp,
+                    )
+                    OutlinedButton(
+                        onClick = onOpenDeviceSystemSettings,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp)),
+                    ) {
+                        Text("打开电视系统设置（去开 ADB 调试）", fontSize = 13.sp)
+                    }
+                }
+            }
+
+            if (isTvMode && !alreadyEnabled) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(RhTokens.GoodSoft)
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text("国产电视推荐：本机一键开启（免命令行）", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = RhTokens.Good)
+                    Text(
+                        text = "只要电视开启了「ADB 调试 / 网络调试」，点下方按钮即可弹出安卓官方「允许调试吗？」授权框，点「允许」就会自动安全开启无障碍（手机扫主页二维码在网页后台也能点）。",
+                        fontSize = 12.sp,
+                        color = RhTokens.InkPrimary,
+                        lineHeight = 18.sp,
+                    )
+                    Button(
+                        onClick = {
+                            if (adbRunning) return@Button
+                            adbRunning = true
+                            adbStatusMsg = "正在连接本机 ADB（5555）… 如弹出「允许调试吗？」请勾选「一律允许」并点「允许」"
+                            adbStatusOk = false
+                            onTryLocalAdbAccessibility { res ->
+                                adbRunning = false
+                                adbStatusOk = res.ok
+                                adbStatusMsg = res.message
+                            }
+                        },
+                        enabled = !adbRunning,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = RhTokens.Good),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(46.dp)
+                            .tvFocusHighlight(RoundedCornerShape(12.dp)),
+                    ) {
+                        Text(
+                            text = if (adbRunning) "正在等待电视授权确认…" else "⚡ 本机一键开启无障碍（免命令行）",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White,
+                        )
+                    }
+                    adbStatusMsg?.let { msg ->
+                        Text(
+                            text = msg,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = if (adbStatusOk) RhTokens.Good else RhTokens.Warn,
+                            lineHeight = 18.sp,
+                        )
+                    }
+                }
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                OnboardingStepLine("1", "进入「已下载的应用」", "在系统无障碍页面里点「已下载的应用」（部分手机/电视叫「已安装的服务」或「无障碍服务」）。")
                 OnboardingStepLine("2", "点进「10RemoteHub 遥控器辅助服务」", "只需要开启我们这一项，不需要动系统自带的其他无障碍功能。")
-                OnboardingStepLine("3", "打开开关并确认", "拨开开关点允许，返回本应用就能在其他 App 里全局改键。")
+                OnboardingStepLine("3", "打开开关并确认", "拨开开关点允许，返回本应用就能在其他 App 里全局改键或用手机微信扫码控制。")
+            }
+            if (isTvMode) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(RhTokens.AccentSoft)
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text("备用方式：电脑 ADB 安全追加命令", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = RhTokens.Accent)
+                    Text(
+                        text = "• 授权时务必「追加」而不是覆盖电视原有的无障碍服务（避免停掉电视自带语音助手）。\n" +
+                            "• 1 GB 低内存电视无需普通悬浮窗权限：虚拟鼠标、框选导航与速查浮层均走无障碍浮层，开了无障碍即可直接生效。",
+                        fontSize = 12.sp,
+                        color = RhTokens.InkPrimary,
+                        lineHeight = 18.sp,
+                    )
+                    Text(
+                        text = adbCmd,
+                        fontSize = 11.sp,
+                        fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                        color = RhTokens.InkSecondary,
+                        lineHeight = 16.sp,
+                    )
+                }
             }
             Column(
                 modifier = Modifier
@@ -3444,13 +4364,34 @@ private fun AccessibilityGuideSheet(
                     Text("去应用信息页 ›", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = RhTokens.Warn)
                 }
             }
-            Button(
-                onClick = onGoAccessibility,
-                shape = RoundedCornerShape(14.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = RhTokens.Accent),
-                modifier = Modifier.fillMaxWidth().height(50.dp),
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text("去系统无障碍", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                Button(
+                    onClick = {
+                        if (!onTryOpenNativeAccessibility()) {
+                            nativeMissing = true
+                        }
+                    },
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = RhTokens.Accent),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .tvFocusHighlight(RoundedCornerShape(14.dp)),
+                ) {
+                    Text("去系统无障碍", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                }
+                OutlinedButton(
+                    onClick = onDismiss,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .height(48.dp)
+                        .tvFocusHighlight(RoundedCornerShape(14.dp)),
+                ) {
+                    Text("我知道了", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                }
             }
         }
     }
@@ -3499,7 +4440,7 @@ private fun AppearanceRow() {
                         .weight(1f)
                         .clip(RoundedCornerShape(8.dp))
                         .background(if (selected) rh(0xFFFFFFFF, 0xFF48484A) else Color.Transparent)
-                        .clickable { RhTheme.set(ctx, value) }
+                        .tvFocusHighlight(RoundedCornerShape(8.dp)) { RhTheme.set(ctx, value) }
                         .padding(vertical = 8.dp),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -3523,7 +4464,10 @@ private fun SettingToggleRow(
     onCheckedChange: (Boolean) -> Unit,
 ) {
     Row(
-        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .tvFocusHighlight(RoundedCornerShape(10.dp)) { onCheckedChange(!checked) }
+            .padding(vertical = 4.dp, horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
@@ -3546,6 +4490,35 @@ private fun SettingToggleRow(
 }
 
 @Composable
+private fun SettingActionRow(
+    title: String,
+    subtitle: String,
+    actionText: String,
+    actionColor: Color = RhTokens.Accent,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .tvFocusHighlight(RoundedCornerShape(10.dp)) { onClick() }
+            .padding(vertical = 14.dp, horizontal = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(title, fontSize = 15.sp, fontWeight = FontWeight.Medium, color = RhTokens.InkPrimary)
+            Text(subtitle, fontSize = 13.sp, color = RhTokens.InkSecondary)
+        }
+        Text(
+            text = actionText,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = actionColor,
+        )
+    }
+}
+
+@Composable
 private fun PermissionRow(
     title: String,
     subtitle: String,
@@ -3555,8 +4528,8 @@ private fun PermissionRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable { onClick() }
-            .padding(vertical = 14.dp),
+            .tvFocusHighlight(RoundedCornerShape(10.dp)) { onClick() }
+            .padding(vertical = 14.dp, horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
@@ -3592,7 +4565,7 @@ private fun UpdateSettingsSection() {
                 is AppUpdater.State.UpToDate -> "已是最新版本" to RhTokens.Good
                 is AppUpdater.State.Available -> "发现新版本 ${s.info.version}" to RhTokens.Accent
                 is AppUpdater.State.Downloading ->
-                    (if (s.attempt > 1) "直连较慢，已换备用线路 ${s.attempt - 1}… ${s.percent}%" else "正在下载 ${s.info.version}… ${s.percent}%") to RhTokens.Accent
+                    (if (s.attempt > 1) "已自动切换备用线路 ${s.attempt - 1}… ${s.percent}%" else "正在下载 ${s.info.version}… ${s.percent}%") to RhTokens.Accent
                 is AppUpdater.State.ReadyToInstall -> "${s.info.version} 已下载并通过校验，点安装" to RhTokens.Good
                 is AppUpdater.State.Failed -> s.message to RhTokens.Danger
             }
@@ -3665,7 +4638,7 @@ private fun UpdatePromptHost() {
                 title = { Text("正在下载 ${s.info.version}") },
                 text = {
                     Text(
-                        if (s.attempt > 1) "直连较慢，已换备用线路 ${s.attempt - 1}（已下载 ${s.percent}%）。完成后会自动核对签名并打开系统安装。"
+                        if (s.attempt > 1) "已自动切换备用线路 ${s.attempt - 1}（已下载 ${s.percent}%）。完成后会自动核对签名并打开系统安装。"
                         else "已下载 ${s.percent}%，完成后会自动核对签名并打开系统安装。",
                     )
                 },

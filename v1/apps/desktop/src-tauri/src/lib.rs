@@ -14,7 +14,9 @@ use remotehub_core::model::{
 };
 use remotehub_core::nine_key::PinyinDictionary;
 use remotehub_core::photo::{Point2, rectify_rgba8};
-use remotehub_core::protocols::{RECEIVER_0416_0602, VoiceProtocolId};
+use remotehub_core::protocols::{
+    RECEIVER_0416_0601, RECEIVER_0416_0602, VoiceProtocolId, is_usb_0416_receiver,
+};
 use remotehub_core::source::{ChannelHealth, SourceEvent, TransportKind};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use remotehub_core::system_ble_voice::{SYSTEM_BLE_SOURCE_ID, SystemBleVoiceEvent};
@@ -31,7 +33,7 @@ use remotehub_runtime::{
 use serde::Serialize;
 use serde_json::json;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 /// Lock that survives a panic elsewhere: a thread that panicked while holding the engine lock
@@ -76,7 +78,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, LogicalSize, Manager, RunEvent, State, WindowEvent};
+use tauri::{AppHandle, Emitter, LogicalSize, Manager, RunEvent, State, WebviewWindowBuilder, WindowEvent};
 use updater::{
     DownloadedUpdate, UpdateCheckResult, UpdateProgressEvent, UpdateSettingsSnapshot,
     fetch_update_check, launch_installer, make_settings_snapshot, open_folder_or_url,
@@ -128,7 +130,70 @@ struct LiveRuntime {
     downloaded_update: Mutex<Option<DownloadedUpdate>>,
     /// Resolved UI locale hint sent by the WebView (`0` = unknown/auto, `1` = zh-CN, `2` = en).
     ui_locale_hint: AtomicU8,
+    /// Deferred navigation target (`settings`, `phone`, `onboarding`, `update`) queued when the
+    /// main WebView is being lazily recreated from hibernated/low-memory state.
+    pending_navigate: Mutex<Option<String>>,
+    /// Monotonic generation guarding the HUD idle-release timer so rapid voice/HUD reuse cancels
+    /// any pending WebView destruction.
+    hud_idle_gen: Arc<AtomicU64>,
     epoch: Instant,
+}
+
+const HUD_IDLE_RELEASE_SECS: u64 = 30;
+const RELEASE_WEBVIEW_SETTING_KEY: &str = "release_webview_on_close";
+
+/// Low-memory mode (cross-platform Windows / macOS / Linux): release WebView windows when closed
+/// or idle to drop resident RAM (~350 MB -> ~50 MB on Windows, ~150+ MB saved on macOS/Linux).
+/// Enabled by default unless the user explicitly sets `settings.release_webview_on_close = false`.
+fn release_webview_on_close_from_settings(
+    settings: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    settings
+        .get(RELEASE_WEBVIEW_SETTING_KEY)
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+}
+
+fn should_release_webview_on_close(rt: &LiveRuntime) -> bool {
+    let eng = rt.engine.lock_ok();
+    release_webview_on_close_from_settings(&eng.library.settings)
+}
+
+fn window_theme_from_settings(
+    settings: &serde_json::Map<String, serde_json::Value>,
+) -> Option<tauri::Theme> {
+    match settings
+        .get("theme")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("dark") => Some(tauri::Theme::Dark),
+        Some("light") => Some(tauri::Theme::Light),
+        _ => None,
+    }
+}
+
+fn main_window_title(en: bool) -> &'static str {
+    if en {
+        "10RemoteHub · Remotes & Voice"
+    } else {
+        "10RemoteHub · 遥控器与语音"
+    }
+}
+
+/// Queue a closure onto the Tauri main event loop via a worker hop so it NEVER re-enters a
+/// currently executing `on_window_event` / `on_tray_icon_event` / `on_menu_event` callback
+/// (prevents WebView2 COM/message-loop reentrancy on Windows).
+fn post_to_main_thread<F>(app: &AppHandle, f: F)
+where
+    F: FnOnce(AppHandle) + Send + 'static,
+{
+    let app = app.clone();
+    thread::spawn(move || {
+        let app_inner = app.clone();
+        let _ = app.run_on_main_thread(move || f(app_inner));
+    });
 }
 
 /// Atomically gate AND enqueue collector voice commands under a single mutex ordered by monotonic
@@ -764,7 +829,7 @@ fn receiver_wanted(lib: &RemoteLibrary) -> bool {
         || lib.active_remote().is_some_and(|r| {
             r.connections.iter().any(|c| {
                 c.transport == remotehub_core::model::ConnectionTransport::Usb
-                    && (c.vendor, c.product) == RECEIVER_0416_0602
+                    && is_usb_0416_receiver(c.vendor, c.product)
             })
         })
 }
@@ -969,39 +1034,169 @@ fn log_hud_placement(
     });
 }
 
-fn sync_hud_window(app: &AppHandle, snap: &HudSnapshot) {
-    let Some(hud) = app.get_webview_window("hud") else {
-        return;
-    };
-    let kind = hud_kind(snap);
-    let mut st = hud_layout_state().lock_ok();
-    if kind.is_empty() {
-        st.kind = "";
-        let _ = hud.hide();
-        return;
+fn ensure_hud_window_on_main(app: &AppHandle) -> Option<tauri::WebviewWindow> {
+    if let Some(hud) = app.get_webview_window("hud") {
+        return Some(hud);
     }
-    if st.kind == kind {
-        // Same HUD updating its content (typing, level meter): size follows the page's report.
-        return;
-    }
-    st.kind = kind;
-    let rt = app.state::<LiveRuntime>();
-    // try_lock: never wait on the engine from a notification path.
-    if let Ok(eng) = rt.engine.try_lock() {
-        st.prefs = eng.library.settings.get("input_overlays").cloned();
-        st.config_dir = Some(eng.config_dir.clone());
-    }
-    st.anchor = rt.platform.focused_input_anchor();
-    let placed = place_hud(app, &hud, &st);
-    if matches!(kind, "nine_key" | "voice_status") {
-        if let Some(dir) = st.config_dir.clone() {
-            log_hud_placement(dir, kind, st.anchor, placed);
+    let mut cfg = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|w| w.label == "hud")?
+        .clone();
+    cfg.create = true;
+    cfg.visible = false;
+    match WebviewWindowBuilder::from_config(app, &cfg).and_then(|b| b.build()) {
+        Ok(hud) => {
+            let _ = hud.set_ignore_cursor_events(true);
+            #[cfg(target_os = "macos")]
+            let _ = hud.set_visible_on_all_workspaces(true);
+            refresh_tray_menu(app);
+            Some(hud)
+        }
+        Err(e) => {
+            eprintln!("[10RemoteHub] lazy-create hud window failed: {e}");
+            None
         }
     }
-    let _ = hud.set_always_on_top(true);
-    // Grid cells accept mouse clicks (parity with 0.3.2); every other HUD is click-through.
-    let _ = hud.set_ignore_cursor_events(kind != "grid");
-    let _ = hud.show();
+}
+
+fn schedule_hud_idle_release(app: &AppHandle, idle_gen: u64) {
+    let rt = app.state::<LiveRuntime>();
+    let stop_flag = Arc::clone(&rt.stop_flag);
+    let hud_idle_gen = Arc::clone(&rt.hud_idle_gen);
+    let app_bg = app.clone();
+    let _ = thread::Builder::new()
+        .name("remotehub-hud-idle-reaper".to_string())
+        .spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(HUD_IDLE_RELEASE_SECS);
+            while Instant::now() < deadline {
+                if stop_flag.load(Ordering::Relaxed)
+                    || hud_idle_gen.load(Ordering::SeqCst) != idle_gen
+                {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(400));
+            }
+            if stop_flag.load(Ordering::Relaxed)
+                || hud_idle_gen.load(Ordering::SeqCst) != idle_gen
+            {
+                return;
+            }
+            let rt_now = app_bg.state::<LiveRuntime>();
+            if !should_release_webview_on_close(&rt_now) {
+                return;
+            }
+            let app_inner = app_bg.clone();
+            let _ = app_bg.run_on_main_thread(move || {
+                let st = hud_layout_state().lock_ok();
+                if !st.kind.is_empty() {
+                    return;
+                }
+                drop(st);
+                if let Some(hud) = app_inner.get_webview_window("hud") {
+                    let _ = hud.destroy();
+                }
+            });
+        });
+}
+
+fn release_idle_hud_now(app: &AppHandle) {
+    post_to_main_thread(app, |app_h| {
+        let st = hud_layout_state().lock_ok();
+        if !st.kind.is_empty() {
+            return;
+        }
+        drop(st);
+        if let Some(hud) = app_h.get_webview_window("hud") {
+            let _ = hud.destroy();
+        }
+    });
+}
+
+fn sync_hud_window(app: &AppHandle, snap: &HudSnapshot) {
+    let kind = hud_kind(snap);
+    let rt = app.state::<LiveRuntime>();
+    if kind.is_empty() {
+        {
+            let mut st = hud_layout_state().lock_ok();
+            st.kind = "";
+        }
+        if let Some(hud) = app.get_webview_window("hud") {
+            let _ = hud.hide();
+            if should_release_webview_on_close(&rt) {
+                let idle_gen = rt.hud_idle_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                schedule_hud_idle_release(app, idle_gen);
+            }
+        }
+        return;
+    }
+
+    // Cancel any pending HUD idle destroy because the HUD is active again.
+    rt.hud_idle_gen.fetch_add(1, Ordering::SeqCst);
+
+    let already_open_same_kind = {
+        let mut st = hud_layout_state().lock_ok();
+        if st.kind == kind && app.get_webview_window("hud").is_some() {
+            true
+        } else {
+            st.kind = kind;
+            // try_lock: never wait on the engine from a notification path.
+            if let Ok(eng) = rt.engine.try_lock() {
+                st.prefs = eng.library.settings.get("input_overlays").cloned();
+                st.config_dir = Some(eng.config_dir.clone());
+            }
+            st.anchor = rt.platform.focused_input_anchor();
+            false
+        }
+    };
+    if already_open_same_kind {
+        return;
+    }
+
+    if let Some(hud) = app.get_webview_window("hud") {
+        let st = hud_layout_state().lock_ok();
+        let placed = place_hud(app, &hud, &st);
+        if matches!(kind, "nine_key" | "voice_status") {
+            if let Some(dir) = st.config_dir.clone() {
+                log_hud_placement(dir, kind, st.anchor, placed);
+            }
+        }
+        let _ = hud.set_always_on_top(true);
+        // Grid cells accept mouse clicks (parity with 0.3.2); every other HUD is click-through.
+        let _ = hud.set_ignore_cursor_events(kind != "grid");
+        let _ = hud.show();
+        return;
+    }
+
+    // Lazy-create HUD window on the main event loop when first needed.
+    post_to_main_thread(app, move |app_h| {
+        let st = hud_layout_state().lock_ok();
+        if st.kind.is_empty() {
+            return;
+        }
+        let active_kind = st.kind;
+        let anchor = st.anchor;
+        let config_dir = st.config_dir.clone();
+        drop(st);
+        let Some(hud) = ensure_hud_window_on_main(&app_h) else {
+            return;
+        };
+        let st = hud_layout_state().lock_ok();
+        if st.kind != active_kind {
+            return;
+        }
+        let placed = place_hud(&app_h, &hud, &st);
+        if matches!(active_kind, "nine_key" | "voice_status") {
+            if let Some(dir) = config_dir {
+                log_hud_placement(dir, active_kind, anchor, placed);
+            }
+        }
+        let _ = hud.set_always_on_top(true);
+        let _ = hud.set_ignore_cursor_events(active_kind != "grid");
+        let _ = hud.show();
+    });
 }
 
 static WAV_TEST_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -1328,6 +1523,61 @@ fn fit_main_window_to_screen(app: &AppHandle) {
     let _ = w.set_position(tauri::PhysicalPosition::new(x as i32, y as i32));
 }
 
+fn ensure_main_window_on_main(app: &AppHandle) -> Option<tauri::WebviewWindow> {
+    if let Some(win) = app.get_webview_window("main") {
+        #[cfg(target_os = "macos")]
+        set_dock_visible(app, true);
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+        return Some(win);
+    }
+    let mut cfg = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|w| w.label == "main")?
+        .clone();
+    cfg.create = true;
+    cfg.visible = false;
+    let rt = app.state::<LiveRuntime>();
+    let (en, theme) = {
+        let lib = rt.engine.lock_ok().library.clone();
+        (
+            is_english_ui(&rt, &lib),
+            window_theme_from_settings(&lib.settings),
+        )
+    };
+    cfg.title = main_window_title(en).to_string();
+    let mut builder = match WebviewWindowBuilder::from_config(app, &cfg) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("[10RemoteHub] main window config failed: {e}");
+            return None;
+        }
+    };
+    if let Some(t) = theme {
+        builder = builder.theme(Some(t));
+    }
+    match builder.build() {
+        Ok(win) => {
+            #[cfg(target_os = "windows")]
+            fit_main_window_to_screen(app);
+            #[cfg(target_os = "macos")]
+            set_dock_visible(app, true);
+            let _ = win.show();
+            let _ = win.set_focus();
+            refresh_tray_menu(app);
+            Some(win)
+        }
+        Err(e) => {
+            eprintln!("[10RemoteHub] lazy-create main window failed: {e}");
+            None
+        }
+    }
+}
+
 fn show_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         #[cfg(target_os = "macos")]
@@ -1335,7 +1585,44 @@ fn show_main_window(app: &AppHandle) {
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
+        return;
     }
+    post_to_main_thread(app, |app_h| {
+        let _ = ensure_main_window_on_main(&app_h);
+    });
+}
+
+/// Immediately destroy the main WebView (unless an in-app update download is running) and any
+/// currently hidden HUD WebView so the OS reclaims WebView2 / WebKit memory (~200-300 MB) while
+/// keeping all background remote/voice/tray services running uninterrupted.
+fn release_webview_memory_now(app: &AppHandle) -> bool {
+    let rt = app.state::<LiveRuntime>();
+    if rt.update_in_flight.load(Ordering::Relaxed) {
+        return false;
+    }
+    post_to_main_thread(app, |app_h| {
+        let rt_inner = app_h.state::<LiveRuntime>();
+        if rt_inner.update_in_flight.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Some(win) = app_h.get_webview_window("main") {
+            let _ = win.destroy();
+        }
+        {
+            let st = hud_layout_state().lock_ok();
+            let hud_hidden = st.kind.is_empty();
+            drop(st);
+            if hud_hidden {
+                if let Some(hud) = app_h.get_webview_window("hud") {
+                    let _ = hud.destroy();
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        set_dock_visible(&app_h, false);
+        refresh_tray_menu(&app_h);
+    });
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -1345,9 +1632,17 @@ fn show_main_window(app: &AppHandle) {
 const TRAY_ID: &str = "remotehub-tray";
 
 /// Ask the main window to navigate (settings tab, onboarding, update check).
+/// When the main WebView was released (low-memory mode), queue the target in `pending_navigate`
+/// so the newly created window picks it up right after React mounts without losing the event.
 fn emit_navigate(app: &AppHandle, target: &str) {
-    show_main_window(app);
-    let _ = app.emit("remotehub://navigate", json!({ "target": target }));
+    if app.get_webview_window("main").is_some() {
+        show_main_window(app);
+        let _ = app.emit("remotehub://navigate", json!({ "target": target }));
+    } else {
+        let rt = app.state::<LiveRuntime>();
+        *rt.pending_navigate.lock_ok() = Some(target.to_string());
+        show_main_window(app);
+    }
 }
 
 /// Detect whether the host OS prefers a non-Chinese (English) UI when `settings.language` is `"auto"`.
@@ -1429,6 +1724,19 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
 
     let menu = Menu::new(app)?;
     menu.append(&MenuItem::with_id(app, "tray_show", t("打开 10RemoteHub", "Open 10RemoteHub"), true, None::<&str>)?)?;
+    let any_webview_alive =
+        app.get_webview_window("main").is_some() || app.get_webview_window("hud").is_some();
+    menu.append(&MenuItem::with_id(
+        app,
+        "tray_release_ui",
+        if any_webview_alive {
+            t("释放界面内存", "Release UI Memory")
+        } else {
+            t("界面已休眠（省内存）", "UI Sleeping (Low Memory)")
+        },
+        any_webview_alive,
+        None::<&str>,
+    )?)?;
 
     let remotes = Submenu::with_id(app, "tray_remotes", t("切换遥控器", "Switch Remote"), true)?;
     if lib.remotes.is_empty() {
@@ -1643,6 +1951,26 @@ fn handle_tray_menu_event(app_h: &AppHandle, id: &str) {
     }
     match id {
         "tray_show" => show_main_window(app_h),
+        "tray_release_ui" => {
+            if !release_webview_memory_now(app_h) {
+                let rt = app_h.state::<LiveRuntime>();
+                let en = {
+                    let lib = rt.engine.lock_ok().library.clone();
+                    is_english_ui(&rt, &lib)
+                };
+                emit_notifications(
+                    app_h,
+                    vec![UiNotification::Toast {
+                        message: if en {
+                            "Update download in progress; UI memory will be released after it finishes.".to_string()
+                        } else {
+                            "正在下载更新包，下载完成后即可释放界面内存。".to_string()
+                        },
+                        is_error: false,
+                    }],
+                );
+            }
+        }
         "tray_phone" => emit_navigate(app_h, "phone"),
         "tray_phone_disconnect" => {
             let rt = app_h.state::<LiveRuntime>();
@@ -1850,7 +2178,7 @@ fn publish_committed_collectors(lib: &RemoteLibrary, state: &LiveRuntime) {
     if let Some(hid) = state.linux_hid.lock_ok().as_ref() {
         let targets: Vec<remotehub_hal_linux::EvdevTarget> = connections
             .into_iter()
-            .filter(|c| (c.vendor, c.product) != (0x0416, 0x0602))
+            .filter(|c| !is_usb_0416_receiver(c.vendor, c.product))
             .map(|c| remotehub_hal_linux::EvdevTarget {
                 vendor: c.vendor,
                 product: c.product,
@@ -2400,7 +2728,7 @@ fn set_learn_mode(
                 t.ble_address.is_none()
                     && t.transport.as_deref().is_none_or(|tr| tr == "usb")
                     && t.vendor.is_none_or(|v| v == RECEIVER_0416_0602.0)
-                    && t.product.is_none_or(|p| p == RECEIVER_0416_0602.1)
+                    && t.product.is_none_or(|p| p == RECEIVER_0416_0602.1 || p == RECEIVER_0416_0601.1)
             }),
         Ordering::SeqCst,
     );
@@ -2462,7 +2790,7 @@ fn set_learn_mode(
     if let Some(hid) = state.linux_hid.lock_ok().as_ref() {
         if enabled {
             if let Some((vendor, product)) = target_pair {
-                if (vendor, product) != (0x0416, 0x0602) {
+                if !is_usb_0416_receiver(vendor, product) {
                     hid.set_targets(vec![remotehub_hal_linux::EvdevTarget {
                         vendor,
                         product,
@@ -2474,7 +2802,7 @@ fn set_learn_mode(
             let lib = state.engine.lock_ok().library.clone();
             let targets: Vec<remotehub_hal_linux::EvdevTarget> = active_hid_connections(&lib)
                 .into_iter()
-                .filter(|c| (c.vendor, c.product) != (0x0416, 0x0602))
+                .filter(|c| !is_usb_0416_receiver(c.vendor, c.product))
                 .map(|c| remotehub_hal_linux::EvdevTarget {
                     vendor: c.vendor,
                     product: c.product,
@@ -3249,6 +3577,54 @@ fn set_voice_hud_enabled(
 }
 
 #[tauri::command(async)]
+fn set_release_webview_on_close(
+    app: AppHandle,
+    state: State<'_, LiveRuntime>,
+    enabled: bool,
+) -> Result<(), String> {
+    let mut eng = state.engine.lock_ok();
+    if let Some(ref err) = eng.load_error {
+        return Err(format!(
+            "{err}。为避免覆盖损坏的原配置，已阻止修改省内存设置；请先备份或修复原 remotes.json。"
+        ));
+    }
+    let prev = eng.library.settings.insert(
+        RELEASE_WEBVIEW_SETTING_KEY.to_string(),
+        serde_json::Value::Bool(enabled),
+    );
+    if let Err(err) = eng.save_library_guarded(state.platform.platform_name()) {
+        match prev {
+            Some(old) => {
+                eng.library
+                    .settings
+                    .insert(RELEASE_WEBVIEW_SETTING_KEY.to_string(), old);
+            }
+            None => {
+                eng.library.settings.remove(RELEASE_WEBVIEW_SETTING_KEY);
+            }
+        }
+        return Err(err);
+    }
+    drop(eng);
+    if enabled {
+        // If HUD is already hidden, release it so enabling low-memory mode takes effect promptly.
+        release_idle_hud_now(&app);
+    }
+    emit_notifications(&app, vec![UiNotification::LibraryChanged]);
+    Ok(())
+}
+
+#[tauri::command(async)]
+fn release_webview_memory(app: AppHandle) -> bool {
+    release_webview_memory_now(&app)
+}
+
+#[tauri::command(async)]
+fn take_pending_navigate(state: State<'_, LiveRuntime>) -> Option<String> {
+    state.pending_navigate.lock_ok().take()
+}
+
+#[tauri::command(async)]
 fn set_onboarding_completed(
     app: AppHandle,
     state: State<'_, LiveRuntime>,
@@ -3301,6 +3677,25 @@ fn start_cli_ipc(app: &AppHandle, cfg_dir: PathBuf, server: CliIpcServer) {
                             CliIpcResponse {
                                 ok: true,
                                 payload: json!({"ok": true, "shown": true}),
+                            }
+                        }
+                        "release_ui" => {
+                            let released = release_webview_memory_now(&app_ipc);
+                            CliIpcResponse {
+                                ok: true,
+                                payload: json!({"ok": true, "released": released}),
+                            }
+                        }
+                        "window_state" => {
+                            let rt_ipc = app_ipc.state::<LiveRuntime>();
+                            CliIpcResponse {
+                                ok: true,
+                                payload: json!({
+                                    "ok": true,
+                                    "main_alive": app_ipc.get_webview_window("main").is_some(),
+                                    "hud_alive": app_ipc.get_webview_window("hud").is_some(),
+                                    "release_on_close": should_release_webview_on_close(&rt_ipc),
+                                }),
                             }
                         }
                         "status" => {
@@ -3548,13 +3943,20 @@ fn run_desktop(config_dir_override: Option<PathBuf>, start_hidden: bool, _mappin
         checked_release: Mutex::new(None),
         downloaded_update: Mutex::new(None),
         ui_locale_hint: AtomicU8::new(0),
+        pending_navigate: Mutex::new(None),
+        hud_idle_gen: Arc::new(AtomicU64::new(0)),
         epoch,
     };
 
     let mut context = tauri::generate_context!();
-    if start_hidden {
+    if !_mapping_e2e {
         for window in &mut context.config_mut().app.windows {
-            if window.label == "main" {
+            if window.label == "hud" {
+                // Always lazy-create the floating HUD on demand so background RAM stays minimal.
+                window.create = false;
+            } else if window.label == "main" && start_hidden {
+                // Silent autostart (`--start-hidden`): skip creating the main WebView at boot.
+                window.create = false;
                 window.visible = false;
             }
         }
@@ -3574,14 +3976,43 @@ fn run_desktop(config_dir_override: Option<PathBuf>, start_hidden: bool, _mappin
     let app = tauri::Builder::default()
         .manage(runtime)
         .on_window_event(|window, event| {
-            if window.label() == "main" {
-                if let WindowEvent::CloseRequested { api, .. } = event {
+            let label = window.label();
+            if label == "main" {
+                match event {
+                    WindowEvent::CloseRequested { api, .. } => {
+                        let rt = window.state::<LiveRuntime>();
+                        if !rt.quitting.load(Ordering::Relaxed) {
+                            let release_now = should_release_webview_on_close(&rt)
+                                && !rt.update_in_flight.load(Ordering::Relaxed);
+                            #[cfg(target_os = "macos")]
+                            set_dock_visible(window.app_handle(), false);
+                            if !release_now {
+                                api.prevent_close();
+                                let _ = window.hide();
+                            }
+                            // When `release_now` is true, allow the native close to destroy the
+                            // WebView cleanly without calling `destroy()` inside the callback;
+                            // `RunEvent::ExitRequested` keeps the resident tray process alive.
+                        }
+                    }
+                    WindowEvent::Destroyed => {
+                        let rt = window.state::<LiveRuntime>();
+                        if !rt.quitting.load(Ordering::Relaxed) {
+                            #[cfg(target_os = "macos")]
+                            set_dock_visible(window.app_handle(), false);
+                            if should_release_webview_on_close(&rt) {
+                                release_idle_hud_now(window.app_handle());
+                            }
+                            refresh_tray_menu(window.app_handle());
+                        }
+                    }
+                    _ => {}
+                }
+            } else if label == "hud" {
+                if let WindowEvent::Destroyed = event {
                     let rt = window.state::<LiveRuntime>();
                     if !rt.quitting.load(Ordering::Relaxed) {
-                        api.prevent_close();
-                        let _ = window.hide();
-                        #[cfg(target_os = "macos")]
-                        set_dock_visible(window.app_handle(), false);
+                        refresh_tray_menu(window.app_handle());
                     }
                 }
             }
@@ -3911,13 +4342,26 @@ fn run_desktop(config_dir_override: Option<PathBuf>, start_hidden: bool, _mappin
                 let mh_cell: Arc<OnceLock<remotehub_hal_macos::MacHelperVoiceHandle>> =
                     Arc::new(OnceLock::new());
                 let mh_cell_cb = Arc::clone(&mh_cell);
+                let mh_pid = Arc::new(AtomicU16::new(RECEIVER_0416_0602.1));
                 let mh = Arc::new(remotehub_hal_macos::MacHelperCollector::spawn(
                     move |ev: SourceEvent| {
+                        if let SourceEvent::StatusChanged(ref st) = ev {
+                            if st.source_id == "usb:0416:0601" {
+                                mh_pid.store(RECEIVER_0416_0601.1, Ordering::Relaxed);
+                            } else if st.source_id == "usb:0416:0602" {
+                                mh_pid.store(RECEIVER_0416_0602.1, Ordering::Relaxed);
+                            }
+                        }
+                        let src_id = if mh_pid.load(Ordering::Relaxed) == RECEIVER_0416_0601.1 {
+                            "usb:0416:0601"
+                        } else {
+                            "usb:0416:0602"
+                        };
                         let now_ms = epoch_mh.elapsed().as_millis() as u64;
                         let (voice_cmd, vgen, target, notes) = {
                             let mut eng = eng_mh.lock_ok();
                             let (vc, ns) = eng.handle_source_event_from(
-                                Some("usb:0416:0602"),
+                                Some(src_id),
                                 ev,
                                 now_ms,
                                 plat_mh.as_ref(),
@@ -3958,12 +4402,27 @@ fn run_desktop(config_dir_override: Option<PathBuf>, start_hidden: bool, _mappin
                 let col_cell: Arc<OnceLock<remotehub_runtime::Usb0416VoiceHandle>> =
                     Arc::new(OnceLock::new());
                 let col_cell_cb = Arc::clone(&col_cell);
-                let collector = Arc::new(Usb0416Collector::spawn(move |ev: SourceEvent| {
+                let usb_pid = Arc::new(AtomicU16::new(RECEIVER_0416_0602.1));
+                let collector = Arc::new(Usb0416Collector::spawn_with_log_dir(
+                    Some(cfg_dir.join("logs")),
+                    move |ev: SourceEvent| {
+                    if let SourceEvent::StatusChanged(ref st) = ev {
+                        if st.source_id == "usb:0416:0601" {
+                            usb_pid.store(RECEIVER_0416_0601.1, Ordering::Relaxed);
+                        } else if st.source_id == "usb:0416:0602" {
+                            usb_pid.store(RECEIVER_0416_0602.1, Ordering::Relaxed);
+                        }
+                    }
+                    let src_id = if usb_pid.load(Ordering::Relaxed) == RECEIVER_0416_0601.1 {
+                        "usb:0416:0601"
+                    } else {
+                        "usb:0416:0602"
+                    };
                     let now_ms = epoch_usb.elapsed().as_millis() as u64;
                     let (voice_cmd, vgen, target, notes) = {
                         let mut eng = eng_usb.lock_ok();
                         let (vc, ns) = eng.handle_source_event_from(
-                            Some("usb:0416:0602"),
+                            Some(src_id),
                             ev,
                             now_ms,
                             plat_usb.as_ref(),
@@ -4101,7 +4560,7 @@ fn run_desktop(config_dir_override: Option<PathBuf>, start_hidden: bool, _mappin
                 let epoch_hid = rt.epoch;
                 let init_targets: Vec<remotehub_hal_linux::EvdevTarget> = initial_connections
                     .into_iter()
-                    .filter(|c| (c.vendor, c.product) != (0x0416, 0x0602))
+                    .filter(|c| !is_usb_0416_receiver(c.vendor, c.product))
                     .map(|c| remotehub_hal_linux::EvdevTarget {
                         vendor: c.vendor,
                         product: c.product,
@@ -4291,6 +4750,9 @@ fn run_desktop(config_dir_override: Option<PathBuf>, start_hidden: bool, _mappin
             open_external_url,
             open_backups_folder,
             set_voice_hud_enabled,
+            set_release_webview_on_close,
+            release_webview_memory,
+            take_pending_navigate,
             set_onboarding_completed,
             set_ui_locale,
             phone_remote_cmds::phone_remote_status,
@@ -4309,6 +4771,18 @@ fn run_desktop(config_dir_override: Option<PathBuf>, start_hidden: bool, _mappin
         .expect("error building 10RemoteHub");
 
     app.run(|app_handle, event| {
+        if let RunEvent::ExitRequested { code, api, .. } = &event {
+            let rt = app_handle.state::<LiveRuntime>();
+            // Keep the resident tray/menu-bar process alive when the last WebView window is
+            // closed or released in low-memory mode. Explicit Quit (`code.is_some()` or
+            // `quitting == true`) and macOS Cmd+Q while a window is open still exit normally.
+            if code.is_none()
+                && !rt.quitting.load(Ordering::Relaxed)
+                && app_handle.webview_windows().is_empty()
+            {
+                api.prevent_exit();
+            }
+        }
         #[cfg(target_os = "macos")]
         if let RunEvent::Reopen { .. } = event {
             show_main_window(app_handle);
@@ -4415,5 +4889,46 @@ mod dongle_instance_tests {
             Some((0x0416, 0x0602))
         );
         assert_eq!(usb_vid_pid_from_instance(r"ROOT\SYSTEM\0000"), None);
+    }
+}
+
+#[cfg(test)]
+mod low_memory_mode_tests {
+    use super::{
+        RELEASE_WEBVIEW_SETTING_KEY, release_webview_on_close_from_settings,
+        window_theme_from_settings,
+    };
+
+    #[test]
+    fn release_webview_on_close_defaults_true_and_respects_override() {
+        let mut settings = serde_json::Map::new();
+        assert!(release_webview_on_close_from_settings(&settings));
+
+        settings.insert(
+            RELEASE_WEBVIEW_SETTING_KEY.to_string(),
+            serde_json::Value::Bool(false),
+        );
+        assert!(!release_webview_on_close_from_settings(&settings));
+
+        settings.insert(
+            RELEASE_WEBVIEW_SETTING_KEY.to_string(),
+            serde_json::Value::Bool(true),
+        );
+        assert!(release_webview_on_close_from_settings(&settings));
+    }
+
+    #[test]
+    fn window_theme_parses_explicit_light_dark_and_auto() {
+        let mut settings = serde_json::Map::new();
+        assert_eq!(window_theme_from_settings(&settings), None);
+
+        settings.insert("theme".to_string(), serde_json::json!("dark"));
+        assert_eq!(window_theme_from_settings(&settings), Some(tauri::Theme::Dark));
+
+        settings.insert("theme".to_string(), serde_json::json!("light"));
+        assert_eq!(window_theme_from_settings(&settings), Some(tauri::Theme::Light));
+
+        settings.insert("theme".to_string(), serde_json::json!("auto"));
+        assert_eq!(window_theme_from_settings(&settings), None);
     }
 }

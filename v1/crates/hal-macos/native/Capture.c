@@ -64,9 +64,15 @@ static int command_timeout(libusb_device_handle *handle, int code, int arg1, int
 static int is_audio_filler(const unsigned char *bytes) {
     return bytes[46] == 0xff && bytes[47] == 0xff && bytes[48] == 0xff && bytes[49] == 0xff;
 }
+static int is_0601_audio_end(const unsigned char *bytes, int length) {
+    return length >= 4 && bytes[0] == 1 && bytes[1] == 0x81
+        && (bytes[2] & 0x0f) == 0 && bytes[3] == 0xff;
+}
 #define IDLE_SYNC_SECONDS 10.0
+#define IDLE_SYNC_0601_SECONDS 5.0
 #define VOICE_NO_AUDIO_TIMEOUT_S 2.0
 #define VOICE_RELEASE_GAP_S 0.45
+#define VOICE_0601_RELEASE_GAP_S 3.0
 #define VOICE_KEEPALIVE_TIMEOUT_MS 150
 #define VOICE_STOP_TIMEOUT_MS 250
 #define DESCRIPTOR_ATTEMPTS 4
@@ -165,8 +171,17 @@ int main(int argc, char **argv) {
     char claim_operation[48];
     double deadline = 0, keepalive = 0, idle_sync = 0, session_start = 0, last_audio = 0;
     int idle_failures = 0, implicit_stream = 0, ignored_audio_logged = 0;
+    uint16_t open_pid = 0x0602;
+    int is_pid_0601 = 0;
     if (rc) { error(operation, rc); return 1; }
     handle = libusb_open_device_with_vid_pid(context, 0x0416, 0x0602);
+    if (!handle) {
+        handle = libusb_open_device_with_vid_pid(context, 0x0416, 0x0601);
+        if (handle) {
+            open_pid = 0x0601;
+            is_pid_0601 = 1;
+        }
+    }
     operation = "open receiver";
     if (!handle) { rc = LIBUSB_ERROR_NO_DEVICE; goto cleanup; }
 
@@ -280,12 +295,14 @@ int main(int argc, char **argv) {
         rc = submit_reader(r);
         if (rc) goto cleanup;
     }
+    double base_idle_sync_s = is_pid_0601 ? IDLE_SYNC_0601_SECONDS : IDLE_SYNC_SECONDS;
+    double release_gap_s = is_pid_0601 ? VOICE_0601_RELEASE_GAP_S : VOICE_RELEASE_GAP_S;
     operation = "initial voice sync";
-    rc = command(handle, 8, 1, 0);
+    rc = is_pid_0601 ? command(handle, 7, 5, 0) : command(handle, 8, 1, 0);
     if (rc) goto cleanup;
     trace("collector_ready_sync", 0, 0);
-    idle_sync = clock_now() + IDLE_SYNC_SECONDS;
-    printf("{\"type\":\"ready\",\"interfaces\":%d,\"audio\":true}\n", key_descriptors_ok);
+    idle_sync = clock_now() + base_idle_sync_s;
+    printf("{\"type\":\"ready\",\"interfaces\":%d,\"audio\":true,\"product\":%u}\n", key_descriptors_ok, (unsigned)open_pid);
     while (!stopping && getppid() == parent) {
         char controls[64];
         ssize_t length = read(STDIN_FILENO, controls, sizeof controls);
@@ -295,9 +312,9 @@ int main(int argc, char **argv) {
             if (controls[i] == 'S' && phase == 0) {
                 trace("control_start", phase, 0);
                 rc = command(handle, 0x82, 1, 0);
-                if (!rc) rc = command(handle, 8, 1, 0);
+                if (!rc) rc = is_pid_0601 ? command(handle, 1, 1, 0) : command(handle, 8, 1, 0);
                 if (rc) goto cleanup;
-                phase = 1; deadline = clock_now() + 8;
+                phase = is_pid_0601 ? 2 : 1; deadline = clock_now() + 8;
                 session_start = 0; last_audio = 0; implicit_stream = 0; ignored_audio_logged = 0;
             } else if (controls[i] == 'T' && phase) {
                 trace("control_stop", phase, 0);
@@ -308,7 +325,7 @@ int main(int argc, char **argv) {
                 }
                 session_start = 0; last_audio = 0; implicit_stream = 0;
                 if (phase == 3) { phase = 4; deadline = clock_now() + 0.06; }
-                else { phase = 0; idle_sync = clock_now() + IDLE_SYNC_SECONDS; puts("{\"type\":\"end\"}"); }
+                else { phase = 0; idle_sync = clock_now() + base_idle_sync_s; puts("{\"type\":\"end\"}"); }
             } else if (controls[i] == 'X') { stopping = 1; break; }
         }
         if (stopping) break;
@@ -363,22 +380,42 @@ int main(int argc, char **argv) {
              * that 1.8 ms later (盒子USB抓包原始数据.txt:4177), and the voice key then arrives as
              * 01 82 03. Unanswered, or answered with a voice handshake, the remote kept its LED
              * on and no key or voice reached the host (2026-11-27 12:45 and 19:18). */
-            if (transferred >= 3 && bytes[0] == 1 && bytes[1] == 0x86 && bytes[2]) {
+            if (!is_pid_0601 && transferred >= 3 && bytes[0] == 1 && bytes[1] == 0x86 && bytes[2]) {
                 trace("remote_announce", phase, bytes[3]);
                 rc = send_frame(handle, 5, 0, 1, 1, 1);
                 if (rc) goto cleanup;
-            } else if (phase == 0 && transferred >= 3 && !memcmp(bytes, "\x01\x82\x03", 3)
-                       && !(transferred >= 7 && bytes[6] == 0)) {
+            } else if (is_pid_0601 && transferred >= 7 && bytes[0] == 1 && bytes[1] == 0x82
+                       && (bytes[2] & 0x0f) == 3 && bytes[6] == 0) {
+                trace("vendor_release_0601", phase, 0);
+                rc = command_timeout(handle, 0x82, 1, 0, VOICE_STOP_TIMEOUT_MS);
+                if (rc == LIBUSB_ERROR_NO_DEVICE) goto cleanup;
+                if (rc) { trace("voice_ack_failed", phase, rc); rc = 0; }
+                if (phase && phase != 4) {
+                    rc = command_timeout(handle, 1, 0, 0, VOICE_STOP_TIMEOUT_MS);
+                    if (rc == LIBUSB_ERROR_NO_DEVICE) goto cleanup;
+                    if (rc) { trace("voice_stop_failed", phase, rc); rc = 0; }
+                    session_start = 0; last_audio = 0; implicit_stream = 0;
+                    if (phase == 3) { phase = 4; deadline = clock_now() + 0.06; }
+                    else { phase = 0; idle_sync = clock_now() + base_idle_sync_s; puts("{\"type\":\"end\"}"); }
+                }
+            } else if (phase == 0 && transferred >= 3 && bytes[0] == 1 && bytes[1] == 0x82
+                       && (bytes[2] & 0x0f) == 3 && !(transferred >= 7 && bytes[6] == 0)) {
                 trace("vendor_request", phase, 0);
                 rc = command(handle, 0x82, 1, 0);
-                if (!rc) rc = command(handle, 8, 1, 0);
+                if (!rc) rc = is_pid_0601 ? command(handle, 1, 1, 0) : command(handle, 8, 1, 0);
                 if (rc) goto cleanup;
-                phase = 1; deadline = clock_now() + 8;
+                phase = is_pid_0601 ? 2 : 1; deadline = clock_now() + 8;
                 session_start = 0; last_audio = 0; implicit_stream = 0; ignored_audio_logged = 0;
             } else if (phase == 1 && transferred >= 4 && !memcmp(bytes, "\x01\x08\x01\x00", 4)) {
                 rc = command(handle, 1, 1, 0);
                 if (rc) goto cleanup;
                 phase = 2;
+            } else if (is_pid_0601 && is_0601_audio_end(bytes, transferred)) {
+                trace("voice_0601_end", phase, 0);
+                int was_active = phase != 0;
+                phase = 0; session_start = 0; last_audio = 0; implicit_stream = 0;
+                idle_sync = clock_now() + base_idle_sync_s;
+                if (was_active) puts("{\"type\":\"end\"}");
             } else if ((phase == 1 || phase == 2) && transferred == 64
                        && bytes[0] == 1 && bytes[1] == 0x81) {
                 /* Receiver batch XFDA400_B never acknowledges `01 08 01 00` so audio starts
@@ -386,7 +423,7 @@ int main(int argc, char **argv) {
                  * XFDA400_B DOES acknowledge `01 01 xx 00` (54/54 echoes on `01 01 00 00`) and
                  * caps unconfirmed streams at ~55 frames (~0.75 s) unless `01 01 01 00` and
                  * immediate `01 0a 54 45` keepalive are sent when streaming opens. */
-                int filler = is_audio_filler(bytes);
+                int filler = !is_pid_0601 && is_audio_filler(bytes);
                 double now_audio = clock_now();
                 trace("audio_started_implicit", phase, filler ? -1 : bytes[46]);
                 if (phase == 1) {
@@ -397,14 +434,15 @@ int main(int argc, char **argv) {
                 phase = 3; deadline = now_audio + 60;
                 session_start = now_audio;
                 last_audio = filler ? 0 : now_audio;
-                implicit_stream = 1;
-                keepalive = 0;
+                implicit_stream = !is_pid_0601;
+                keepalive = is_pid_0601 ? now_audio + IDLE_SYNC_0601_SECONDS : 0;
                 puts("{\"type\":\"start\"}");
                 if (!filler) packet("audio", 3, bytes, transferred);
             } else if (phase == 2 && transferred >= 4 && !memcmp(bytes, "\x01\x01\x01\x00", 4)) {
                 double now_audio = clock_now();
                 trace("audio_started", phase, 0);
-                phase = 3; deadline = now_audio + 60; keepalive = 0;
+                phase = 3; deadline = now_audio + 60;
+                keepalive = is_pid_0601 ? now_audio + IDLE_SYNC_0601_SECONDS : 0;
                 session_start = now_audio; last_audio = 0; implicit_stream = 0;
                 puts("{\"type\":\"start\"}");
             } else if (transferred >= 3 && bytes[0] == 1 && bytes[1] == 0x86) {
@@ -416,11 +454,11 @@ int main(int argc, char **argv) {
                     if (rc) { trace("voice_stop_failed", phase, rc); rc = 0; }
                     session_start = 0; last_audio = 0; implicit_stream = 0;
                     if (phase == 3) { phase = 4; deadline = clock_now() + 0.06; }
-                    else { phase = 0; idle_sync = clock_now() + IDLE_SYNC_SECONDS; puts("{\"type\":\"end\"}"); }
+                    else { phase = 0; idle_sync = clock_now() + base_idle_sync_s; puts("{\"type\":\"end\"}"); }
                 }
             } else if ((phase == 3 || phase == 4) && transferred >= 2 && bytes[0] == 1 && bytes[1] == 0x81) {
                 if (transferred != 64) { rc = LIBUSB_ERROR_IO; goto cleanup; }
-                if (!is_audio_filler(bytes)) {
+                if (is_pid_0601 || !is_audio_filler(bytes)) {
                     if (phase == 3) {
                         if (!last_audio) trace("audio_first", phase, bytes[46]);
                         last_audio = clock_now();
@@ -428,7 +466,7 @@ int main(int argc, char **argv) {
                     packet("audio", 3, bytes, transferred);
                 }
             } else if (transferred >= 2 && bytes[0] == 1 && bytes[1] == 0x81
-                       && (phase != 0 || (transferred == 64 && !is_audio_filler(bytes)))) {
+                       && (phase != 0 || (transferred == 64 && (is_pid_0601 || !is_audio_filler(bytes))))) {
                 if (!ignored_audio_logged) {
                     trace("audio_ignored", phase, transferred);
                     ignored_audio_logged = 1;
@@ -438,13 +476,13 @@ int main(int argc, char **argv) {
         double now = clock_now();
         if (phase == 0 && now >= idle_sync) {
             operation = "idle sync";
-            rc = send_command(handle, 8, 1, 0, 0);
+            rc = is_pid_0601 ? send_command(handle, 7, 5, 0, 0) : send_command(handle, 8, 1, 0, 0);
             if (rc == LIBUSB_ERROR_NO_DEVICE) goto cleanup;
             /* A receiver that stops answering gets the sync ever more rarely (10 s doubling to
              * 5 min): every timed-out transfer is aborted by the host controller, and repeating
              * that against an unresponsive device drove a controller into errors that ended in a
              * kernel panic. Keys and voice still work the moment it answers again. */
-            double interval = IDLE_SYNC_SECONDS;
+            double interval = base_idle_sync_s;
             if (rc) {
                 if (idle_failures < 5) ++idle_failures;
                 for (int i = 0; i < idle_failures; ++i) interval *= 2;
@@ -459,15 +497,22 @@ int main(int argc, char **argv) {
         }
         operation = "voice keepalive";
         if (phase == 3 && now >= keepalive) {
-            unsigned int ka_timeout = implicit_stream ? VOICE_KEEPALIVE_TIMEOUT_MS : 1000;
-            rc = command_timeout(handle, 10, 84, 69, ka_timeout);
-            if (rc == LIBUSB_ERROR_NO_DEVICE) goto cleanup;
-            if (rc) {
-                trace("voice_keepalive_failed", phase, rc);
-                rc = 0;
-                keepalive = implicit_stream ? deadline + 1 : now + 1;
+            if (is_pid_0601) {
+                rc = command_timeout(handle, 7, 5, 0, VOICE_KEEPALIVE_TIMEOUT_MS);
+                if (rc == LIBUSB_ERROR_NO_DEVICE) goto cleanup;
+                if (rc) { trace("voice_keepalive_failed", phase, rc); rc = 0; }
+                keepalive = now + IDLE_SYNC_0601_SECONDS;
             } else {
-                keepalive = now + 1;
+                unsigned int ka_timeout = implicit_stream ? VOICE_KEEPALIVE_TIMEOUT_MS : 1000;
+                rc = command_timeout(handle, 10, 84, 69, ka_timeout);
+                if (rc == LIBUSB_ERROR_NO_DEVICE) goto cleanup;
+                if (rc) {
+                    trace("voice_keepalive_failed", phase, rc);
+                    rc = 0;
+                    keepalive = implicit_stream ? deadline + 1 : now + 1;
+                } else {
+                    keepalive = now + 1;
+                }
             }
         }
         if (phase == 3 && last_audio == 0 && session_start > 0 && now - session_start > VOICE_NO_AUDIO_TIMEOUT_S) {
@@ -477,11 +522,12 @@ int main(int argc, char **argv) {
             if (rc == LIBUSB_ERROR_NO_DEVICE) goto cleanup;
             if (rc) { trace("voice_stop_failed", phase, rc); rc = 0; }
             phase = 0; session_start = 0; last_audio = 0; implicit_stream = 0;
-            idle_sync = now + IDLE_SYNC_SECONDS;
+            idle_sync = now + base_idle_sync_s;
             puts("{\"type\":\"end\"}");
-        } else if (phase == 3 && last_audio > 0 && now - last_audio > VOICE_RELEASE_GAP_S) {
+        } else if (phase == 3 && last_audio > 0 && now - last_audio > release_gap_s) {
             /* XFDA400_B ends a session by stopping the audio stream without sending `01 86 00`,
-             * so a 450 ms gap after the last non-filler frame ends the take (matches protocols.rs). */
+             * so a 450 ms gap after the last non-filler frame ends the take (matches protocols.rs).
+             * 0416:0601 uses a 3 s fallback gap in addition to explicit release / 01 81 00 FF. */
             operation = "voice stop";
             int audio_span_ms = session_start > 0 ? (int)((last_audio - session_start) * 1000.0) : 0;
             trace("voice_released", phase, audio_span_ms);
@@ -489,7 +535,7 @@ int main(int argc, char **argv) {
             if (rc == LIBUSB_ERROR_NO_DEVICE) goto cleanup;
             if (rc) { trace("voice_stop_failed", phase, rc); rc = 0; }
             phase = 0; session_start = 0; last_audio = 0; implicit_stream = 0;
-            idle_sync = now + IDLE_SYNC_SECONDS;
+            idle_sync = now + base_idle_sync_s;
             puts("{\"type\":\"end\"}");
         }
         if (phase && now >= deadline) {
@@ -502,7 +548,7 @@ int main(int argc, char **argv) {
             }
             if (phase < 3) puts("{\"type\":\"warning\",\"message\":\"voice handshake timeout\"}");
             phase = 0; session_start = 0; last_audio = 0; implicit_stream = 0;
-            idle_sync = now + IDLE_SYNC_SECONDS;
+            idle_sync = now + base_idle_sync_s;
             puts("{\"type\":\"end\"}");
         }
         if (ferror(stdout)) break;

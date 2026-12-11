@@ -30,6 +30,7 @@ export function accessHeading(level: AccessLevel): string {
 }
 
 const RECEIVER_0416_0602 = [0x0416, 0x0602] as const;
+const RECEIVER_0416_0601 = [0x0416, 0x0601] as const;
 const FIBER0D_PAIR = [0x0416, 0x0300] as const;
 const MSBC_PAIR = [0x2717, 0x32b8] as const;
 
@@ -62,6 +63,7 @@ export const REMOTE_KINDS: Record<RemoteKind, { readonly n: number; readonly tit
 
 const KNOWN_KINDS: [readonly [number, number], RemoteKind][] = [
   [RECEIVER_0416_0602, "receiver"],
+  [RECEIVER_0416_0601, "receiver"],
   [[0x620a, 0x0407], "standard_bt"],
   [[0x18d1, 0x9450], "partial_bt"],
   [FIBER0D_PAIR, "dongle_bt"],
@@ -235,7 +237,9 @@ export function deviceAccess(dev: DetectedDevice): { level: AccessLevel; text: s
     };
   }
   let detail: string;
-  if (isPair(dev, RECEIVER_0416_0602) || dev.voice_protocol === "usb-0416-0602") {
+  if (isPair(dev, RECEIVER_0416_0601)) {
+    detail = tr("配套接收器 0416:0601，普通按键与语音通道均已适配。", "Dedicated receiver 0416:0601 — keys and voice channel supported.");
+  } else if (isPair(dev, RECEIVER_0416_0602) || dev.voice_protocol === "usb-0416-0602") {
     detail = tr("配套接收器 0416:0602，全部按键都能读。", "Dedicated receiver 0416:0602 — all keys are readable.");
   } else if (dev.id.startsWith("ble:")) {
     detail = tr("已通过外接蓝牙棒直连，按键都能读。", "Connected directly via external USB Bluetooth dongle — all keys are readable.");
@@ -496,10 +500,10 @@ const BOUNDARIES_ZH: Record<BoundaryCase, Boundary> = {
   voice_private: {
     title: "遥控器私有语音通道",
     signs: "系统声音输入列表里找不到这只遥控器的麦克风（它不是标准 USB Audio / 蓝牙 HFP 麦克风），语音通过厂商私有 USB 接口或 BLE GATT 特征回传。",
-    user: "当前软件内置配套 0416:0602、BLE FIBER0D、ATV Voice 与 HID mSBC（如 2717:32B8）的私有收音，连接时按服务与报告结构自动识别。其他遥控器推荐先用「用电脑麦克风」；要接入这只遥控器自带的私有麦克风，需要先采样分析控制命令、分片格式与编码。",
+    user: "当前软件内置配套 0416:0602 / 0416:0601、BLE FIBER0D、ATV Voice 与 HID mSBC（如 2717:32B8）的私有收音，连接时按服务与报告结构自动识别。其他遥控器推荐先用「用电脑麦克风」；要接入这只遥控器自带的私有麦克风，需要先采样分析控制命令、分片格式与编码。",
     userTry: ["先用电脑麦克风：在「语音设置」选「用电脑麦克风」。"],
     proven: [
-      "0416:0602（USB 2.4G）：通过 Interface 3（bulk OUT 控制 + interrupt IN 音频）发送批准/同步/启动/保活命令，每 20ms 一帧 40 字节 G.722.1 解码为 PCM，经本地虚拟麦克风送入识别软件。",
+      "0416:0602 / 0416:0601（USB 2.4G）：通过 Interface 3（OUT 控制 + interrupt IN 音频）发送批准/同步/启动/保活命令，每 20ms 一帧 40 字节 G.722.1 解码为 PCM，经本地虚拟麦克风送入识别软件。",
       "FIBER0D（BLE 语音遥控器）：通过厂商 GATT 特征 F8（语音键事件）、FB（录音开关）、FC（音频通知）三包拼一帧解码，松手后保留尾帧。",
       "2717:32B8（BLE 语音遥控器）：HID 报告 5 的 01/00 标记说话开始/结束，音频是 mSBC（16 kHz，HFP H2 头 + AD 00 00 帧头），每帧 60 字节拆成 3 条 20 字节通知、轮流走报告 6/7/8；这几个报告标成 feature 却会通知，需单独订阅，且连接间隔要固定 7.5 ms 才收得全。",
     ],
@@ -608,10 +612,10 @@ const BOUNDARIES_EN: Record<BoundaryCase, Boundary> = {
   voice_private: {
     title: "Proprietary Remote Voice Channel",
     signs: "Remote microphone does not appear in OS sound inputs; voice is sent via proprietary USB or BLE GATT packets.",
-    user: "Built-in decoding currently covers 0416:0602, BLE FIBER0D, ATV Voice, and HID mSBC (e.g., 2717:32B8). For other remotes, use Computer Microphone or sample the voice protocol for adaptation.",
+    user: "Built-in decoding currently covers 0416:0602 / 0416:0601, BLE FIBER0D, ATV Voice, and HID mSBC (e.g., 2717:32B8). For other remotes, use Computer Microphone or sample the voice protocol for adaptation.",
     userTry: ["Use Computer Microphone in Voice Settings for immediate dictation."],
     proven: [
-      "0416:0602 (USB 2.4G): Interface 3 control + 40-byte G.722.1 audio frames @ 50 fps.",
+      "0416:0602 / 0416:0601 (USB 2.4G): Interface 3 control + 40-byte G.722.1 audio frames @ 50 fps.",
       "FIBER0D (BLE): GATT F8/FB/FC characteristics reassembled 3 notifications per frame.",
       "2717:32B8 (BLE): HID report 5 start/stop + mSBC 60-byte frames split across reports 6/7/8 at 7.5 ms connection interval.",
     ],

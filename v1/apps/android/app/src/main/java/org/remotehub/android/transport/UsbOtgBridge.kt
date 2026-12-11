@@ -36,10 +36,15 @@ class UsbOtgBridge(
     companion object {
         const val VENDOR_0416 = 0x0416
         const val PRODUCT_0602 = 0x0602
+        const val PRODUCT_0601 = 0x0601
         const val VOICE_INTERFACE = 3
         val KEY_INTERFACES = intArrayOf(1, 4)
+        val KEY_INTERFACES_0601 = intArrayOf(0, 1, 4)
         const val READ_EP_VOICE = 0x84
         const val WRITE_EP_VOICE = 0x05
+
+        fun isUsb0416Receiver(vendorId: Int, productId: Int): Boolean =
+            vendorId == VENDOR_0416 && (productId == PRODUCT_0602 || productId == PRODUCT_0601)
     }
 
     private var conn: UsbDeviceConnection? = null
@@ -61,13 +66,15 @@ class UsbOtgBridge(
 
         var keysReady = false
         var voiceReady = false
-        val is0416 = device.vendorId == VENDOR_0416 && device.productId == PRODUCT_0602
+        val is0416 = isUsb0416Receiver(device.vendorId, device.productId)
+        val keyInterfaces = if (device.productId == PRODUCT_0601) KEY_INTERFACES_0601 else KEY_INTERFACES
 
         // 1. Claim key interfaces (decoupled from voice).
-        // On 0416:0602 claim ONLY key interfaces 1 & 4 (avoid stealing air-mouse interface 2).
+        // On 0416:0602 claim ONLY key interfaces 1 & 4 (avoid stealing air-mouse interface 2);
+        // on 0416:0601 (XFRB303) claim key interfaces 0, 1 & 4.
         for (idx in 0 until device.interfaceCount) {
             val intf = device.getInterface(idx)
-            val isTargetKey = is0416 && (intf.id in KEY_INTERFACES)
+            val isTargetKey = is0416 && (intf.id in keyInterfaces)
             val isGenericHid = !is0416 && intf.interfaceClass == UsbConstants.USB_CLASS_HID
 
             if ((isTargetKey || isGenericHid) && connection.claimInterface(intf, true)) {
@@ -97,14 +104,28 @@ class UsbOtgBridge(
             }
         }
 
-        // 2. Independently claim 0416:0602 voice interface 3
+        // 2. Independently claim 0416:0602 / 0416:0601 voice interface 3
+        // Dynamically resolve IN/OUT endpoints so both XFDAG01_B (0x84/0x05) and
+        // XFDA400_B / XFRB303 0416:0601 (0x82/0x03) work reliably.
         if (is0416) {
+            runCatching { core.initUsb0416(device.productId) }
             for (idx in 0 until device.interfaceCount) {
                 val intf = device.getInterface(idx)
                 if (intf.id == VOICE_INTERFACE && connection.claimInterface(intf, true)) {
                     claimed += intf
                     val inEp = findEndpointByAddress(intf, READ_EP_VOICE)
+                        ?: findInterruptEndpoint(intf, UsbConstants.USB_DIR_IN)
                     val outEp = findEndpointByAddress(intf, WRITE_EP_VOICE)
+                        ?: findInterruptEndpoint(intf, UsbConstants.USB_DIR_OUT)
+                    Log.i(
+                        "10RemoteHub",
+                        "usb voice attach pid=0x%04x intf=%d inEp=0x%02x outEp=0x%02x".format(
+                            device.productId,
+                            intf.id,
+                            inEp?.address ?: 0,
+                            outEp?.address ?: 0,
+                        ),
+                    )
                     if (inEp != null && outEp != null) {
                         val ready = core.usb0416ReadyFrame()
                         connection.bulkTransfer(outEp, ready, ready.size, 1000)

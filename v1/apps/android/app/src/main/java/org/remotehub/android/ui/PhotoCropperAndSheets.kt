@@ -42,6 +42,8 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -78,11 +80,13 @@ import androidx.compose.ui.unit.sp
 import org.remotehub.android.core.AndroidActionSpec
 import org.remotehub.android.core.AndroidAppLayer
 import org.remotehub.android.core.AndroidGestureSlot
+import org.remotehub.android.core.AndroidHoldPointPolicy
 import org.remotehub.android.core.AndroidKeyAction
 import org.remotehub.android.core.AndroidKeyBinding
 import org.remotehub.android.core.AndroidKeyCatalog
 import org.remotehub.android.core.AndroidLayerOverride
 import org.remotehub.android.core.AndroidMacroStep
+import org.remotehub.android.core.AndroidSwipeConfig
 import org.remotehub.android.core.InstalledAppInfo
 import kotlin.math.roundToInt
 
@@ -377,6 +381,11 @@ internal fun GestureActionPickerSheet(
         onPicked: (org.remotehub.android.core.UiElementSelector) -> Unit,
         onCancel: () -> Unit,
     ) -> Boolean,
+    boxNavActive: Boolean = false,
+    cursorModeActive: Boolean = false,
+    onTryBoxNav: () -> Unit = {},
+    onTryCursorMode: () -> Unit = {},
+    onTryHud: () -> Unit = {},
     onDismiss: () -> Unit,
     onSaveGlobal: (AndroidKeyBinding) -> Unit,
     onSaveLayerOverride: (layerId: String, single: AndroidActionSpec?, doubleTap: AndroidActionSpec?, longPress: AndroidActionSpec?) -> Unit,
@@ -406,7 +415,7 @@ internal fun GestureActionPickerSheet(
     val scrollState = rememberScrollState()
     val coroutineScope = rememberCoroutineScope()
 
-    val isHoldExclusive = singleSpec.action == AndroidKeyAction.HOLD_POINT
+    val isHoldExclusive = AndroidHoldPointPolicy.isPhysicalSingleHold(singleSpec)
     LaunchedEffect(isHoldExclusive) {
         if (isHoldExclusive && activeSlot != AndroidGestureSlot.SINGLE) {
             activeSlot = AndroidGestureSlot.SINGLE
@@ -429,10 +438,23 @@ internal fun GestureActionPickerSheet(
 
     fun updateCurrentSpec(next: AndroidActionSpec) {
         if (next.action == AndroidKeyAction.HOLD_POINT) {
-            activeSlot = AndroidGestureSlot.SINGLE
-            singleSpec = next
-            doubleSpec = AndroidActionSpec()
-            longSpec = AndroidActionSpec()
+            if (activeSlot == AndroidGestureSlot.SINGLE) {
+                singleSpec = next
+                if (!next.sendEnter) {
+                    // Physical hold-and-release directly consumes key down/up edges.
+                    doubleSpec = AndroidActionSpec()
+                    longSpec = AndroidActionSpec()
+                }
+            } else {
+                // Double-tap / long-press hold always uses toggle-hold ("trigger to hold, press again to release")
+                // and coexists cleanly with single-tap and other gesture slots on the same key.
+                val normalized = next.copy(sendEnter = true)
+                when (activeSlot) {
+                    AndroidGestureSlot.DOUBLE -> doubleSpec = normalized
+                    AndroidGestureSlot.LONG_PRESS -> longSpec = normalized
+                    AndroidGestureSlot.SINGLE -> singleSpec = normalized
+                }
+            }
             return
         }
         when (activeSlot) {
@@ -675,6 +697,14 @@ internal fun GestureActionPickerSheet(
                                     lineHeight = 18.sp,
                                     color = rh(0xFF1F2937, 0xFFE5E5EA),
                                 )
+                                OutlinedButton(
+                                    onClick = onTryHud,
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, Color(0xFF0A84FF)),
+                                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp).height(38.dp),
+                                ) {
+                                    Text("立即试用 · 预览按键速查浮层", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF0A84FF))
+                                }
                             }
                         }
                     }
@@ -734,6 +764,19 @@ internal fun GestureActionPickerSheet(
                                     lineHeight = 18.sp,
                                     color = rh(0xFF1F2937, 0xFFE5E5EA),
                                 )
+                                OutlinedButton(
+                                    onClick = onTryBoxNav,
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, if (boxNavActive) Color(0xFFFF9F0A) else Color(0xFF0A84FF)),
+                                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp).height(38.dp),
+                                ) {
+                                    Text(
+                                        text = if (boxNavActive) "试用中 · 点此关闭框选导航" else "立即试用框选导航",
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (boxNavActive) Color(0xFFD97706) else Color(0xFF0A84FF),
+                                    )
+                                }
                             }
                         }
                     }
@@ -904,6 +947,19 @@ internal fun GestureActionPickerSheet(
                                     lineHeight = 18.sp,
                                     color = rh(0xFF1F2937, 0xFFE5E5EA),
                                 )
+                                OutlinedButton(
+                                    onClick = onTryCursorMode,
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, if (cursorModeActive) Color(0xFFFF9F0A) else Color(0xFF0A84FF)),
+                                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp).height(38.dp),
+                                ) {
+                                    Text(
+                                        text = if (cursorModeActive) "试用中 · 点此关闭虚拟鼠标" else "立即试用虚拟鼠标",
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (cursorModeActive) Color(0xFFD97706) else Color(0xFF0A84FF),
+                                    )
+                                }
                             }
                         }
                     }
@@ -986,6 +1042,163 @@ internal fun GestureActionPickerSheet(
                         }
                     }
 
+                    AndroidKeyAction.SCROLL_UP,
+                    AndroidKeyAction.SCROLL_DOWN,
+                    AndroidKeyAction.SWIPE_LEFT,
+                    AndroidKeyAction.SWIPE_RIGHT -> {
+                        val cfg = AndroidSwipeConfig.parse(spec.action, spec.param)
+                        val isVertical = AndroidSwipeConfig.isVertical(spec.action)
+                        val dimLabel = if (isVertical) "屏幕高度" else "屏幕宽度"
+                        val presets = listOf(
+                            25 to "25% 小幅",
+                            45 to "45% 半屏",
+                            60 to "60% 大幅",
+                            75 to "75% 整屏",
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = rh(0xFFF8FAFC, 0xFF242426),
+                            border = BorderStroke(1.dp, rh(0xFFE5E7EB, 0xFF3A3A3C)),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = "滑动距离（占$dimLabel）",
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = rh(0xFF111827, 0xFFF2F2F7),
+                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        if (cfg.isCustom(spec.action)) {
+                                            Text(
+                                                text = "恢复默认",
+                                                fontSize = 12.sp,
+                                                color = rh(0xFF6B7280, 0xFF8E8E93),
+                                                modifier = Modifier.clickable {
+                                                    updateCurrentSpec(spec.copy(param = ""))
+                                                },
+                                            )
+                                        }
+                                        Surface(
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = rh(0xFFEBF4FF, 0xFF12304F),
+                                        ) {
+                                            Text(
+                                                text = "${cfg.distancePercent}%",
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = Color(0xFF0A84FF),
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                            )
+                                        }
+                                    }
+                                }
+
+                                Slider(
+                                    value = cfg.distancePercent.toFloat(),
+                                    onValueChange = { raw ->
+                                        val nextPct = raw.roundToInt().coerceIn(
+                                            AndroidSwipeConfig.MIN_PERCENT,
+                                            AndroidSwipeConfig.MAX_PERCENT,
+                                        )
+                                        val encoded = cfg.copy(distancePercent = nextPct).encode(spec.action)
+                                        updateCurrentSpec(spec.copy(param = encoded))
+                                    },
+                                    valueRange = AndroidSwipeConfig.MIN_PERCENT.toFloat()..AndroidSwipeConfig.MAX_PERCENT.toFloat(),
+                                    colors = SliderDefaults.colors(
+                                        thumbColor = Color(0xFF0A84FF),
+                                        activeTrackColor = Color(0xFF0A84FF),
+                                        inactiveTrackColor = rh(0xFFE5E7EB, 0xFF3A3A3C),
+                                    ),
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    presets.forEach { (pct, label) ->
+                                        val active = cfg.distancePercent == pct
+                                        Surface(
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = if (active) rh(0xFFEBF4FF, 0xFF12304F) else rh(0xFFFFFFFF, 0xFF2C2C2E),
+                                            border = BorderStroke(
+                                                1.dp,
+                                                if (active) Color(0xFF0A84FF) else rh(0xFFE5E7EB, 0xFF3A3A3C),
+                                            ),
+                                            modifier = Modifier.clickable {
+                                                val encoded = cfg.copy(distancePercent = pct).encode(spec.action)
+                                                updateCurrentSpec(spec.copy(param = encoded))
+                                            },
+                                        ) {
+                                            Text(
+                                                text = label,
+                                                fontSize = 12.sp,
+                                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                                color = if (active) Color(0xFF0A84FF) else rh(0xFF334155, 0xFFD1D1D6),
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                            )
+                                        }
+                                    }
+                                }
+
+                                HorizontalDivider(color = rh(0xFFE5E7EB, 0xFF3A3A3C), thickness = 0.75.dp)
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Column(
+                                        modifier = Modifier.weight(1f).padding(end = 10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        Text(
+                                            text = "防惯性飞屏（稳滑停稳）",
+                                            fontSize = 13.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = rh(0xFF111827, 0xFFF2F2F7),
+                                        )
+                                        Text(
+                                            text = "刷抖音评论区、聊天记录、长文章建议开启，滑多少停多少；关闭为快速轻甩，适合刷下一条视频。",
+                                            fontSize = 11.5.sp,
+                                            lineHeight = 16.sp,
+                                            color = rh(0xFF6B7280, 0xFF8E8E93),
+                                        )
+                                    }
+                                    Switch(
+                                        checked = cfg.noInertia,
+                                        onCheckedChange = { checked ->
+                                            val encoded = cfg.copy(noInertia = checked).encode(spec.action)
+                                            updateCurrentSpec(spec.copy(param = encoded))
+                                        },
+                                        colors = SwitchDefaults.colors(checkedTrackColor = Color(0xFF0A84FF)),
+                                    )
+                                }
+
+                                if (cfg.noInertia && !org.remotehub.android.service.RemoteAccessibilityService.supportsContinuableHold) {
+                                    Text(
+                                        text = "提示：当前系统为 Android 7.x，将通过放慢滑速来减小惯性（Android 8.0+ 支持终点停稳完全消惯性）。",
+                                        fontSize = 11.5.sp,
+                                        lineHeight = 16.sp,
+                                        color = RhTokens.Warn,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     AndroidKeyAction.TAP_POINT, AndroidKeyAction.HOLD_POINT -> {
                         val isHold = spec.action == AndroidKeyAction.HOLD_POINT
                         val parts = spec.param.split(",")
@@ -1045,6 +1258,14 @@ internal fun GestureActionPickerSheet(
                                     lineHeight = 17.5.sp,
                                     color = rh(0xFF334155, 0xFFD1D1D6),
                                 )
+                                if (isHold && !org.remotehub.android.service.RemoteAccessibilityService.supportsContinuableHold) {
+                                    Text(
+                                        text = "提示：当前系统为 Android 7.x，暂不支持“随按随松”连续按住，将自动执行约 1.2 秒固定长按（随按随松需 Android 8.0 及以上）。",
+                                        fontSize = 11.5.sp,
+                                        lineHeight = 16.5.sp,
+                                        color = RhTokens.Warn,
+                                    )
+                                }
 
                                 Button(
                                     onClick = {
@@ -1134,7 +1355,7 @@ internal fun GestureActionPickerSheet(
                                     OutlinedTextField(
                                         value = spec.paramLabel,
                                         onValueChange = { updateCurrentSpec(spec.copy(paramLabel = it)) },
-                                        placeholder = { Text(if (isHold) "例如：豆包九键空格 / 微信按住说话" else "例如：评论区 / 收藏 / 听书", fontSize = 13.sp) },
+                                        placeholder = { Text(if (isHold) "例如：右边缘2倍速 / 豆包九键空格 / 微信按住说话" else "例如：评论区 / 收藏 / 听书", fontSize = 13.sp) },
                                         singleLine = true,
                                         shape = RoundedCornerShape(10.dp),
                                         modifier = Modifier.fillMaxWidth(),
@@ -1143,6 +1364,49 @@ internal fun GestureActionPickerSheet(
                                             unfocusedContainerColor = rh(0xFFFFFFFF, 0xFF2C2C2E),
                                         ),
                                     )
+                                }
+
+                                if (isHold) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Text(
+                                            text = "常用按住位置快捷预设（抖音倍速请选屏幕边缘，避免长按中间弹菜单）",
+                                            fontSize = 11.5.sp,
+                                            lineHeight = 16.sp,
+                                            color = rh(0xFF5B606A, 0xFFAEAEB2),
+                                        )
+                                        FlowRow(
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            AndroidHoldPointPolicy.ALL_PRESETS.forEach { preset ->
+                                                val isPresetSelected = spec.param.trim() == preset.param
+                                                Surface(
+                                                    shape = RoundedCornerShape(9.dp),
+                                                    color = if (isPresetSelected) rh(0xFFEBF4FF, 0xFF12304F) else rh(0xFFFFFFFF, 0xFF2C2C2E),
+                                                    border = BorderStroke(
+                                                        1.dp,
+                                                        if (isPresetSelected) Color(0xFF0A84FF) else rh(0xFFD1D5DB, 0xFF48484A),
+                                                    ),
+                                                    modifier = Modifier.clickable {
+                                                        updateCurrentSpec(
+                                                            spec.copy(
+                                                                param = preset.param,
+                                                                paramLabel = preset.label,
+                                                                sendEnter = if (activeSlot == AndroidGestureSlot.SINGLE) preset.toggleMode else true,
+                                                            )
+                                                        )
+                                                    },
+                                                ) {
+                                                    Text(
+                                                        text = "${preset.label} (${preset.param})",
+                                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                                        fontSize = 12.sp,
+                                                        color = if (isPresetSelected) Color(0xFF0A84FF) else rh(0xFF1F2937, 0xFFE5E5EA),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
 
                                 if (pickerNotice.isNotBlank()) {
@@ -1160,6 +1424,7 @@ internal fun GestureActionPickerSheet(
                                 )
 
                                 if (isHold) {
+                                    val forceToggle = activeSlot != AndroidGestureSlot.SINGLE
                                     HorizontalDivider(color = rh(0xFFE5E7EB, 0xFF3A3A3C), thickness = 0.75.dp)
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
@@ -1167,11 +1432,20 @@ internal fun GestureActionPickerSheet(
                                         horizontalArrangement = Arrangement.SpaceBetween,
                                     ) {
                                         Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
-                                            Text("点一下开始按住 / 再点一下松手", fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = rh(0xFF111827, 0xFFF2F2F7))
-                                            Text("适合信号源键这类无法物理长按的按钮，或免手累按住说话", fontSize = 11.5.sp, color = rh(0xFF5B606A, 0xFFAEAEB2))
+                                            Text("触发开始按住 / 再按一下松手", fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = rh(0xFF111827, 0xFFF2F2F7))
+                                            Text(
+                                                text = if (forceToggle) {
+                                                    "双击 / 长按触发时固定为点按开关模式（触发后一直按住，再按一下该键松开），不影响此键其他手势"
+                                                } else {
+                                                    "开启后按一下一直按住、再按一下松手（适合抖音2倍速、免手累说话，也可与双击/长按共存）"
+                                                },
+                                                fontSize = 11.5.sp,
+                                                color = rh(0xFF5B606A, 0xFFAEAEB2),
+                                            )
                                         }
                                         Switch(
-                                            checked = spec.sendEnter,
+                                            checked = forceToggle || spec.sendEnter,
+                                            enabled = !forceToggle,
                                             onCheckedChange = { updateCurrentSpec(spec.copy(sendEnter = it)) },
                                             colors = SwitchDefaults.colors(checkedTrackColor = Color(0xFF0A84FF)),
                                         )
@@ -1238,7 +1512,7 @@ internal fun GestureActionPickerSheet(
                     else -> Unit
                 }
 
-                // Categorized action chips (HOLD_POINT selectable from both 单击 and 长按!)
+                // Categorized action chips (HOLD_POINT selectable on 单击, 双击, and 长按!)
                 val groups = listOf("刷屏与触控", "系统控制", "媒体控制", "应用与文件", "进阶动作", "其他")
                 groups.forEach { groupName ->
                     val items = AndroidKeyAction.entries.filter { act ->
@@ -1246,7 +1520,7 @@ internal fun GestureActionPickerSheet(
                             (act != AndroidKeyAction.VOICE_HOLD || spec.action == AndroidKeyAction.VOICE_HOLD) &&
                             when {
                                 activeSlot == AndroidGestureSlot.DOUBLE ->
-                                    act != AndroidKeyAction.VOICE_HOLD && act != AndroidKeyAction.HOLD_POINT && act != AndroidKeyAction.PASSTHROUGH
+                                    act != AndroidKeyAction.VOICE_HOLD && act != AndroidKeyAction.PASSTHROUGH
                                 activeSlot == AndroidGestureSlot.LONG_PRESS ->
                                     act != AndroidKeyAction.VOICE_HOLD && act != AndroidKeyAction.PASSTHROUGH
                                 else -> true
@@ -1266,26 +1540,32 @@ internal fun GestureActionPickerSheet(
                                         color = if (selected) rh(0xFFEBF4FF, 0xFF12304F) else rh(0xFFF3F4F6, 0xFF2C2C2E),
                                         border = if (selected) BorderStroke(1.5.dp, Color(0xFF0A84FF)) else null,
                                         modifier = Modifier.clickable {
-                                            val next = if (spec.action == act) spec else AndroidActionSpec(
-                                                action = act,
-                                                param = when (act) {
-                                                    AndroidKeyAction.TAP_POINT -> "0.50,0.50"
-                                                    AndroidKeyAction.HOLD_POINT -> "0.50,0.93"
-                                                    AndroidKeyAction.MACRO -> AndroidKeyCatalog.serializeMacroSteps(
-                                                        listOf(
-                                                            AndroidMacroStep(AndroidKeyAction.DOUBLE_TAP_LIKE, delayMs = 250),
-                                                            AndroidMacroStep(AndroidKeyAction.SCROLL_DOWN, delayMs = 0),
+                                            val next = if (spec.action == act) {
+                                                spec
+                                            } else if (act == AndroidKeyAction.HOLD_POINT) {
+                                                AndroidHoldPointPolicy.defaultSpecForSlot(activeSlot)
+                                            } else {
+                                                AndroidActionSpec(
+                                                    action = act,
+                                                    param = when (act) {
+                                                        AndroidKeyAction.TAP_POINT -> "0.50,0.50"
+                                                        AndroidKeyAction.MACRO -> AndroidKeyCatalog.serializeMacroSteps(
+                                                            listOf(
+                                                                AndroidMacroStep(AndroidKeyAction.DOUBLE_TAP_LIKE, delayMs = 250),
+                                                                AndroidMacroStep(AndroidKeyAction.SCROLL_DOWN, delayMs = 0),
+                                                            )
                                                         )
-                                                    )
-                                                    else -> ""
-                                                },
-                                                paramLabel = when (act) {
-                                                    AndroidKeyAction.HOLD_POINT -> "豆包九键空格"
-                                                    else -> ""
-                                                },
-                                            )
+                                                        else -> ""
+                                                    },
+                                                    paramLabel = "",
+                                                )
+                                            }
                                             updateCurrentSpec(next)
                                             if (act in setOf(
+                                                    AndroidKeyAction.SCROLL_UP,
+                                                    AndroidKeyAction.SCROLL_DOWN,
+                                                    AndroidKeyAction.SWIPE_LEFT,
+                                                    AndroidKeyAction.SWIPE_RIGHT,
                                                     AndroidKeyAction.HOLD_POINT,
                                                     AndroidKeyAction.TAP_POINT,
                                                     AndroidKeyAction.CURSOR_TOGGLE,

@@ -23,6 +23,7 @@ object NativeBridge {
     external fun coreVersion(): String
     external fun registerUsbHidDescriptor(interfaceNum: Int, descriptor: ByteArray): String
     external fun feedUsbKeyReport(interfaceNum: Int, packet: ByteArray): String
+    external fun initUsb0416(productId: Int)
     external fun usb0416ReadyFrame(): ByteArray
     external fun feedUsb0416Voice(packet: ByteArray, nowMs: Long): String
     external fun usb0416SetVoice(active: Boolean, nowMs: Long): String
@@ -100,6 +101,10 @@ class JniMobileCoreBridge : MobileCoreBridge {
 
     override fun feedUsbKeyReport(interfaceNum: Int, packet: ByteArray): List<KeyEdge> =
         NativeBridge.parseKeyEdges(NativeBridge.feedUsbKeyReport(interfaceNum, packet))
+
+    override fun initUsb0416(productId: Int) {
+        NativeBridge.initUsb0416(productId)
+    }
 
     override fun usb0416ReadyFrame(): ByteArray = NativeBridge.usb0416ReadyFrame()
 

@@ -21,7 +21,8 @@ use crate::hci_proto::{
     HCI_EVT_ENCRYPTION_CHANGE,
     HCI_OP_LE_CREATE_CONN, HCI_OP_LE_RAND, HCI_OP_LE_SET_SCAN_ENABLE, HCI_OP_LE_SET_SCAN_PARAMS,
     HCI_OP_READ_BD_ADDR, HCI_OP_READ_LOCAL_VERSION, HCI_OP_RESET, HciError, L2CAP_CID_ATT,
-    L2CAP_CID_SMP, SmpAction, SmpJustWorksInitiator, SmpPhase, encode_att_write_cmd, encode_hci_command,
+    L2CAP_CID_SMP, SmpAction, SmpJustWorksInitiator, SmpPhase, encode_att_write_cmd,
+    encode_fiber0d_cmd_write, encode_hci_command,
     encode_conn_update, encode_le_start_encryption, encode_voice_conn_update, hex_to_fixed,
     is_known_external_bt_dongle, is_known_integrated_bt_device, is_usb_bluetooth_hci,
     parse_att_notification, parse_local_version_resp,
@@ -2094,6 +2095,7 @@ enum ActiveBleSession {
     Fiber0d {
         session: Box<Fiber0dSession>,
         cmd_handle: Option<u16>,
+        cmd_props: Option<u8>,
     },
     Atv {
         hid: GenericBleSession,
@@ -2175,6 +2177,7 @@ struct DiscoveredGatt {
     report_handles: HashMap<u16, u8>,
     subscribed_report_ids: HashSet<u8>,
     cmd_handle: Option<u16>,
+    cmd_props: Option<u8>,
     hid_cccd_subscribed: usize,
     fiber0d_voice_ready: bool,
     atv_voice_ready: bool,
@@ -2298,7 +2301,7 @@ fn scan_gatt_layout(
                           e: u16,
                           smp: &mut SmpJustWorksInitiator,
                           new_bond: &mut Option<(String, u16, String)>|
-     -> Result<Vec<(u16, u16, Vec<u8>)>, String> {
+     -> Result<Vec<(u16, u8, u16, Vec<u8>)>, String> {
         let mut out = Vec::new();
         let mut cur = s;
         while cur <= e {
@@ -2341,10 +2344,11 @@ fn scan_gatt_layout(
             let mut last = cur;
             for chunk in rsp[2..].chunks_exact(item_len) {
                 let decl_h = u16::from_le_bytes([chunk[0], chunk[1]]);
+                let props = chunk[2];
                 let val_h = u16::from_le_bytes([chunk[3], chunk[4]]);
                 let uuid = chunk[5..].to_vec();
                 last = decl_h;
-                out.push((decl_h, val_h, uuid));
+                out.push((decl_h, props, val_h, uuid));
             }
             if last >= e || last < cur {
                 break;
@@ -2416,10 +2420,11 @@ fn scan_gatt_layout(
     let mut report_map = Vec::new();
     let mut report_handles = HashMap::new();
     let mut cmd_handle = None;
+    let mut cmd_props = None;
     let mut hid_cccds: Vec<(u16, u8)> = Vec::new();
     let mut notifying_non_input: Vec<(u16, u8, Vec<u16>)> = Vec::new();
     let hid_chars = discover_chars(hid_start, hid_end, smp, &mut new_bond)?;
-    for (idx, &(_decl_h, val_h, ref uuid)) in hid_chars.iter().enumerate() {
+    for (idx, &(_decl_h, props, val_h, ref uuid)) in hid_chars.iter().enumerate() {
         check_cancelled()?;
         let next_start = hid_chars
             .get(idx + 1)
@@ -2463,7 +2468,7 @@ fn scan_gatt_layout(
                     }
                 }
                 diag.line(&format!(
-                    "hid report h=0x{val_h:04X} id={report_id} type={report_type} cccd={}",
+                    "hid report h=0x{val_h:04X} id={report_id} type={report_type} props=0x{props:02X} cccd={}",
                     char_cccds.len()
                 ));
                 if report_type == 1 {
@@ -2479,6 +2484,7 @@ fn scan_gatt_layout(
                     }
                     if report_id == FIBER0D_VOICE_COMMAND_REPORT {
                         cmd_handle = Some(val_h);
+                        cmd_props = Some(props);
                     }
                 }
             }
@@ -2501,7 +2507,7 @@ fn scan_gatt_layout(
     if let Some((ds, de)) = dis_range {
         check_cancelled()?;
         if let Ok(dis_chars) = discover_chars(ds, de, smp, &mut new_bond) {
-            for (_decl, val_h, uuid) in dis_chars {
+            for (_decl, _props, val_h, uuid) in dis_chars {
                 check_cancelled()?;
                 if uuid.len() == 2 {
                     match u16::from_le_bytes([uuid[0], uuid[1]]) {
@@ -2563,7 +2569,7 @@ fn scan_gatt_layout(
     if let Some((bs, be)) = battery_range {
         check_cancelled()?;
         if let Ok(chars) = discover_chars(bs, be, smp, &mut new_bond) {
-            for (idx, &(_decl, val_h, ref uuid)) in chars.iter().enumerate() {
+            for (idx, &(_decl, _props, val_h, ref uuid)) in chars.iter().enumerate() {
                 if uuid.as_slice() != [0x19, 0x2A] {
                     continue;
                 }
@@ -2593,7 +2599,7 @@ fn scan_gatt_layout(
             let mut tx = None;
             let mut rx = None;
             let mut ctl = None;
-            for (idx, &(_decl, val_h, ref uuid)) in chars.iter().enumerate() {
+            for (idx, &(_decl, _props, val_h, ref uuid)) in chars.iter().enumerate() {
                 check_cancelled()?;
                 let next_end = chars.get(idx + 1).map(|c| c.0.saturating_sub(1)).unwrap_or(ae);
                 if uuid.as_slice() == ATV_TX_LE {
@@ -2636,7 +2642,7 @@ fn scan_gatt_layout(
         for (vs, ve, vuuid) in &vendor_ranges {
             check_cancelled()?;
             let chars = discover_chars(*vs, *ve, smp, &mut new_bond).unwrap_or_default();
-            for (idx, (decl_h, val_h, cuuid)) in chars.iter().enumerate() {
+            for (idx, (decl_h, _props, val_h, cuuid)) in chars.iter().enumerate() {
                 check_cancelled()?;
                 let next_end = chars.get(idx + 1).map(|c| c.0.saturating_sub(1)).unwrap_or(*ve);
                 let mut cccds = Vec::new();
@@ -2679,6 +2685,7 @@ fn scan_gatt_layout(
         input_cccds: hid_cccds,
         notifying_non_input,
         cmd_handle,
+        cmd_props,
         firmware,
         pnp_raw,
         atv_handles,
@@ -2718,6 +2725,7 @@ fn subscribe_gatt_layout(
         input_cccds: hid_cccds,
         notifying_non_input,
         cmd_handle,
+        cmd_props,
         firmware,
         pnp_raw,
         atv_handles,
@@ -2856,6 +2864,7 @@ fn subscribe_gatt_layout(
         report_handles,
         subscribed_report_ids,
         cmd_handle,
+        cmd_props,
         hid_cccd_subscribed,
         fiber0d_voice_ready,
         atv_voice_ready,
@@ -3014,6 +3023,7 @@ fn build_ble_session(
                 let session = ActiveBleSession::Fiber0d {
                     session: Box::new(s),
                     cmd_handle: gatt.cmd_handle,
+                    cmd_props: gatt.cmd_props,
                 };
                 return Some((session, gatt.fiber0d_voice_ready));
             }
@@ -3521,11 +3531,13 @@ fn run_ble_supervisor(
                             ActiveBleSession::Fiber0d {
                                 session,
                                 cmd_handle,
+                                cmd_props,
                             } => {
                                 let ev = session.set_use_remote_mic(enabled);
                                 if let Some(h) = *cmd_handle {
                                     for c in &ev.commands {
-                                        let _ = l.send_att(conn.handle, &encode_att_write_cmd(h, c));
+                                        let (pdu, _) = encode_fiber0d_cmd_write(h, *cmd_props, c);
+                                        let _ = l.send_att(conn.handle, &pdu);
                                     }
                                 }
                                 if !enabled {
@@ -3606,6 +3618,7 @@ fn run_ble_supervisor(
                             ActiveBleSession::Fiber0d {
                                 session,
                                 cmd_handle,
+                                cmd_props,
                             } => {
                                 let ev = if active {
                                     let mut pkt = [0u8; 20];
@@ -3624,7 +3637,8 @@ fn run_ble_supervisor(
                                 };
                                 if let Some(h) = *cmd_handle {
                                     for c in &ev.commands {
-                                        let _ = l.send_att(conn.handle, &encode_att_write_cmd(h, c));
+                                        let (pdu, _) = encode_fiber0d_cmd_write(h, *cmd_props, c);
+                                        let _ = l.send_att(conn.handle, &pdu);
                                     }
                                 }
                                 emit_ble_events(&peer_sid, conn.vid, conn.pid, ev, None, &on_event);
@@ -3822,20 +3836,22 @@ fn run_ble_supervisor(
                                         ActiveBleSession::Fiber0d {
                                             session,
                                             cmd_handle,
+                                            cmd_props,
                                         } => {
                                             if let Some(&rid) = conn.report_handles.get(&val_h) {
                                                 let ev = session.feed(rid, payload);
                                                 if let Some(ch_h) = *cmd_handle {
                                                     for c in &ev.commands {
+                                                        let (pdu, is_req) =
+                                                            encode_fiber0d_cmd_write(ch_h, *cmd_props, c);
                                                         l.diag.line(&format!(
-                                                            "fiber0d tx {} (after rid={rid} {})",
+                                                            "fiber0d tx {} op={} props={:?} (after rid={rid} {})",
                                                             hex_prefix(c, c.len()),
+                                                            if is_req { "req" } else { "cmd" },
+                                                            cmd_props.map(|p| format!("0x{p:02X}")),
                                                             hex_prefix(payload, 3)
                                                         ));
-                                                        let _ = l.send_att(
-                                                            conn.handle,
-                                                            &encode_att_write_cmd(ch_h, c),
-                                                        );
+                                                        let _ = l.send_att(conn.handle, &pdu);
                                                     }
                                                 }
                                                 if session.ending && conn.fiber0d_tail_deadline.is_none() {
@@ -3916,6 +3932,21 @@ fn run_ble_supervisor(
                                             }
                                         }
                                     }
+                                }
+                            } else if matches!(conn.session, ActiveBleSession::Fiber0d { .. }) {
+                                match acl.get(8).copied() {
+                                    Some(ATT_OP_WRITE_RSP) => {
+                                        l.diag.line("fiber0d write rsp ok");
+                                    }
+                                    Some(ATT_OP_ERROR_RSP) if acl.len() >= 13 => {
+                                        let req_op = acl[9];
+                                        let err_h = u16::from_le_bytes([acl[10], acl[11]]);
+                                        let err_code = acl[12];
+                                        l.diag.line(&format!(
+                                            "fiber0d att err req=0x{req_op:02X} h=0x{err_h:04X} err=0x{err_code:02X}"
+                                        ));
+                                    }
+                                    _ => {}
                                 }
                             }
                         }

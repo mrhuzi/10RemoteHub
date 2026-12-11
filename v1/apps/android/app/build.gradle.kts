@@ -10,13 +10,19 @@ android {
 
     defaultConfig {
         applicationId = "org.remotehub.android"
-        minSdk = 26
+        minSdk = 24
         targetSdk = 35
-        versionCode = 105
-        versionName = "1.0.0"
+        versionCode = 106
+        versionName = "1.1.0"
 
+        val configuredAbis = (project.findProperty("abiFilters") as String?)
+            ?.split(",")
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            ?.takeIf { it.isNotEmpty() }
+            ?: listOf("arm64-v8a", "armeabi-v7a")
         ndk {
-            abiFilters += listOf("arm64-v8a")
+            abiFilters += configuredAbis
         }
     }
 

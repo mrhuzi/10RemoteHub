@@ -125,3 +125,27 @@ diff --git a/v1/crates/core/src/protocols.rs b/v1/crates/core/src/protocols.rs
          assert_eq!(session.fragment_errors(), 0);
      }
  
+@@ -1747,6 +1800,7 @@
+             toggle_mode: false,
+             decoder: Some(G7221Decoder::new()),
+             fragments: Default::default(),
++            lenient_tail: false,
+             active: false,
+             ending: false,
+             voice_key_held: false,
+@@ -1789,6 +1843,7 @@
+             toggle_mode: true,
+             decoder: Some(G7221Decoder::new()),
+             fragments: Default::default(),
++            lenient_tail: false,
+             active: false,
+             ending: false,
+             voice_key_held: false,
+@@ -1852,6 +1907,7 @@
+             toggle_mode: false,
+             decoder: Some(G7221Decoder::new()),
+             fragments: Default::default(),
++            lenient_tail: false,
+             active: false,
+             ending: false,
+             voice_key_held: false,

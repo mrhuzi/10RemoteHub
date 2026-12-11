@@ -1,0 +1,40 @@
+name: sync-fork-main
+
+# Fast-forwards the fork's `main` to upstream `yizhixiaoheigou/10RemoteHub@main`.
+# The connector used to author this repo cannot create a branch from an arbitrary upstream
+# commit, so the merge runs in Actions instead: main (1.0.0) is an ancestor of upstream main
+# (1.1.0), which makes this a pure fast-forward with no local commits to reconcile.
+
+on:
+  push:
+    branches: [sync/main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  fast-forward:
+    name: fast-forward main to upstream
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Merge upstream/main into main (ff-only)
+        shell: bash
+        run: |
+          set -e
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/yizhixiaoheigou/10RemoteHub.git
+          git fetch --no-tags upstream main
+          echo "main before: $(git rev-parse HEAD)"
+          echo "upstream   : $(git rev-parse upstream/main)"
+          git merge --ff-only upstream/main
+          git push origin HEAD:refs/heads/main
+          echo "main after : $(git rev-parse HEAD)"
+          git --no-pager log --oneline -3

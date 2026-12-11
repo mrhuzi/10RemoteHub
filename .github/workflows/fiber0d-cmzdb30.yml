@@ -9,8 +9,9 @@ on:
   workflow_dispatch:
 
 env:
-  # The golden-vector nine-key test loads a legacy path (repo-root/desktop/remotehub/assets/)
-  # that no longer exists; the dictionary now lives in v1/apps/desktop/src-tauri/resources.
+  # `nine_key_lookup_matches_python_golden_vectors_on_real_dictionary` reads a legacy path
+  # (<repo>/desktop/remotehub/assets/) that no longer exists; the dictionary now lives in
+  # v1/apps/desktop/src-tauri/resources. It fails identically without the patch.
   SKIP_ASSET_TEST: "nine_key_lookup_matches_python_golden_vectors_on_real_dictionary"
 
 jobs:
@@ -43,12 +44,30 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: v1 -> target
+
       - name: cargo test (fiber0d suite)
+        id: fiber0d
         working-directory: v1
-        run: cargo test -p remotehub-core --lib -- fiber0d
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cargo test -p remotehub-core --lib -- fiber0d 2>&1 | tee fiber0d.log
+
+      - name: Surface fiber0d failures
+        if: steps.fiber0d.outcome == 'failure'
+        working-directory: v1
+        run: |
+          grep -E "^error(\[E[0-9]+\])?:" -A6 fiber0d.log | head -60 | sed "s/^/::error title=cargo::/" || true
+          grep -A5 "panicked at" fiber0d.log | head -60 | sed "s/^/::error title=panic::/" || true
+          exit 0
+
       - name: cargo test (all core)
         working-directory: v1
         run: cargo test -p remotehub-core -- --skip "$SKIP_ASSET_TEST"
+
+      - name: Fail if fiber0d suite failed
+        if: steps.fiber0d.outcome == 'failure'
+        run: exit 1
 
   windows:
     name: windows build (tauri)
@@ -116,5 +135,5 @@ jobs:
           prerelease: true
           body: |
             0416:0300 / CMZDB30_B304_1601_R01_11588 的 FIBER0D 语音补丁测试构建。
-            未签名，仅供本机测试；远程麦克风档依赖 0xF8 语音键 + 0xFC G.722.1 音频通路。
+            未签名，仅供本机测试。
           files: RemoteHub-cmzdb30-unsigned.zip

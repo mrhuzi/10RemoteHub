@@ -125,6 +125,14 @@ jobs:
     permissions:
       contents: write
     steps:
+      # Windows runners set core.autocrlf=true, which rewrites the checked-out sources to CRLF and
+      # makes the patched file hash differ from the delivered patch. Normalize first.
+      - name: Disable CRLF conversion
+        shell: bash
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
       - uses: actions/checkout@v5
         with:
           repository: ${{ env.FORK }}
@@ -139,7 +147,7 @@ jobs:
       - name: Apply Issue #20 fix to 1.1.0
         shell: bash
         run: |
-          git -C src apply --verbose --whitespace=nowarn --ignore-whitespace "../fork/$PATCH_FILE"
+          git -C src apply --verbose --whitespace=nowarn "../fork/$PATCH_FILE"
           grep -q "has_fiber0d_wide_report_structure" src/v1/crates/core/src/protocols.rs
           test "$(sha256sum src/v1/crates/core/src/protocols.rs | cut -d' ' -f1)" = "$PATCHED_SHA" \
             || { echo "::error title=patch::patched protocols.rs does not match the delivered patch"; exit 1; }

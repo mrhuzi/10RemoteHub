@@ -8,6 +8,12 @@ on:
       - ".github/workflows/**"
   workflow_dispatch:
 
+env:
+  # `nine_key_lookup_matches_python_golden_vectors_on_real_dictionary` loads
+  # v1/apps/desktop/remotehub/assets/pinyin-simp-dictionary.txt, which is not tracked in the
+  # repository, so it cannot pass on a fresh checkout (fails identically without the patch).
+  SKIP_ASSET_TEST: "nine_key_lookup_matches_python_golden_vectors_on_real_dictionary"
+
 jobs:
   baseline:
     name: baseline (unpatched)
@@ -21,19 +27,8 @@ jobs:
           workspaces: v1 -> target
           key: baseline
       - name: cargo test (all core, no patch)
-        id: core
         working-directory: v1
-        continue-on-error: true
-        run: |
-          set -o pipefail
-          cargo test -p remotehub-core 2>&1 | tee core-test.log
-      - name: Surface failures
-        if: steps.core.outcome == 'failure'
-        working-directory: v1
-        run: |
-          grep -E "^test .* FAILED$" core-test.log | sed "s/^/::error title=baseline-failing-test::/" || true
-          grep -E "panicked at|assertion" core-test.log | head -20 | sed "s/^/::error title=baseline-panic::/" || true
-          exit 0
+        run: cargo test -p remotehub-core -- --skip "$SKIP_ASSET_TEST"
 
   patched:
     name: patched (FIBER0D CMZDB30)
@@ -58,20 +53,8 @@ jobs:
         run: cargo test -p remotehub-core --lib -- fiber0d
 
       - name: cargo test (all core)
-        id: core
         working-directory: v1
-        continue-on-error: true
-        run: |
-          set -o pipefail
-          cargo test -p remotehub-core 2>&1 | tee core-test.log
-
-      - name: Surface failures
-        if: steps.core.outcome == 'failure'
-        working-directory: v1
-        run: |
-          grep -E "^test .* FAILED$" core-test.log | sed "s/^/::error title=patched-failing-test::/" || true
-          grep -E "panicked at|assertion" core-test.log | head -20 | sed "s/^/::error title=patched-panic::/" || true
-          exit 0
+        run: cargo test -p remotehub-core -- --skip "$SKIP_ASSET_TEST"
 
       - name: cargo build (release)
         working-directory: v1

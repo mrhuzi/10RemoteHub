@@ -39,6 +39,8 @@ jobs:
       - name: Apply FIBER0D CMZDB30 patch
         run: |
           git apply --verbose --whitespace=nowarn ci/fiber0d-cmzdb30.patch
+          git apply --verbose --whitespace=nowarn ci/fiber0d-cmzdb30-tail.patch
+          grep -q "fresh_fragments" v1/crates/core/src/protocols.rs
           git --no-pager diff --stat
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -82,6 +84,8 @@ jobs:
         shell: bash
         run: |
           git apply --verbose --whitespace=nowarn ci/fiber0d-cmzdb30.patch
+          git apply --verbose --whitespace=nowarn ci/fiber0d-cmzdb30-tail.patch
+          grep -q "fresh_fragments" v1/crates/core/src/protocols.rs
           git --no-pager diff --stat
 
       - uses: pnpm/action-setup@v4
@@ -116,7 +120,7 @@ jobs:
           cp "v1/apps/desktop/src-tauri/target/release/10RemoteHub.exe" dist-out/
           mkdir -p dist-out/bundle-nsis
           cp v1/apps/desktop/src-tauri/target/release/bundle/nsis/*.exe dist-out/bundle-nsis/ || true
-          cp ci/fiber0d-cmzdb30.patch dist-out/
+          cp ci/fiber0d-cmzdb30.patch ci/fiber0d-cmzdb30-tail.patch dist-out/
           git --no-pager diff > dist-out/APPLIED-CHANGES.diff
           cd dist-out && 7z a ../RemoteHub-cmzdb30-unsigned.zip .
 
@@ -135,5 +139,6 @@ jobs:
           prerelease: true
           body: |
             0416:0300 / CMZDB30_B304_1601_R01_11588 的 FIBER0D 语音补丁测试构建。
+            v3：重开流时保留宽松帧尾校验，修复「麦克风没声」。
             未签名，仅供本机测试。
           files: RemoteHub-cmzdb30-unsigned.zip

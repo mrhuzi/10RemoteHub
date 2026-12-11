@@ -1,0 +1,60 @@
+name: fiber0d-cmzdb30
+
+on:
+  push:
+    branches: [fiber0d/cmzdb30-ci]
+    paths:
+      - "ci/**"
+      - ".github/workflows/**"
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: apply patch + cargo test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Apply FIBER0D CMZDB30 patch
+        run: |
+          git apply --verbose --whitespace=nowarn ci/fiber0d-cmzdb30.patch
+          echo '--- patched hunks ---'
+          git --no-pager diff --stat
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: v1 -> target
+
+      - name: cargo test (fiber0d suite)
+        working-directory: v1
+        run: cargo test -p remotehub-core --lib -- fiber0d
+
+      - name: cargo test (all core)
+        working-directory: v1
+        run: cargo test -p remotehub-core
+
+      - name: cargo clippy
+        working-directory: v1
+        run: cargo clippy -p remotehub-core --all-targets -- -D warnings
+        continue-on-error: true
+
+      - name: cargo build (release)
+        working-directory: v1
+        run: cargo build -p remotehub-core --release
+
+      - name: Collect build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: remotehub-core-patched
+          path: |
+            v1/target/release/libremotehub_core.rlib
+            v1/target/debug/libremotehub_core.rlib
+          if-no-files-found: warn

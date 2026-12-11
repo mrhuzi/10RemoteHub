@@ -9,9 +9,8 @@ on:
   workflow_dispatch:
 
 env:
-  # `nine_key_lookup_matches_python_golden_vectors_on_real_dictionary` loads
-  # v1/apps/desktop/remotehub/assets/pinyin-simp-dictionary.txt, which is not tracked in the
-  # repository, so it cannot pass on a fresh checkout (fails identically without the patch).
+  # The golden-vector nine-key test loads a legacy path (repo-root/desktop/remotehub/assets/)
+  # that no longer exists; the dictionary now lives in v1/apps/desktop/src-tauri/resources.
   SKIP_ASSET_TEST: "nine_key_lookup_matches_python_golden_vectors_on_real_dictionary"
 
 jobs:
@@ -31,38 +30,90 @@ jobs:
         run: cargo test -p remotehub-core -- --skip "$SKIP_ASSET_TEST"
 
   patched:
-    name: patched (FIBER0D CMZDB30)
+    name: patched core (linux)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
-
       - name: Apply FIBER0D CMZDB30 patch
         run: |
           git apply --verbose --whitespace=nowarn ci/fiber0d-cmzdb30.patch
           git --no-pager diff --stat
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: v1 -> target
+      - name: cargo test (fiber0d suite)
+        working-directory: v1
+        run: cargo test -p remotehub-core --lib -- fiber0d
+      - name: cargo test (all core)
+        working-directory: v1
+        run: cargo test -p remotehub-core -- --skip "$SKIP_ASSET_TEST"
+
+  windows:
+    name: windows build (tauri)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Apply FIBER0D CMZDB30 patch
+        shell: bash
+        run: |
+          git apply --verbose --whitespace=nowarn ci/fiber0d-cmzdb30.patch
+          git --no-pager diff --stat
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: v1/apps/desktop/pnpm-lock.yaml
 
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: v1 -> target
+          workspaces: v1/apps/desktop/src-tauri -> target
 
-      - name: cargo test (fiber0d suite)
-        working-directory: v1
-        run: cargo test -p remotehub-core --lib -- fiber0d
+      - name: Install frontend deps
+        working-directory: v1/apps/desktop
+        run: pnpm install --frozen-lockfile
 
-      - name: cargo test (all core)
-        working-directory: v1
-        run: cargo test -p remotehub-core -- --skip "$SKIP_ASSET_TEST"
+      - name: Build desktop app (NSIS + exe)
+        working-directory: v1/apps/desktop
+        run: pnpm tauri build --bundles nsis
 
-      - name: cargo build (release)
-        working-directory: v1
-        run: cargo build -p remotehub-core --release
+      - name: Collect + zip
+        shell: bash
+        run: |
+          set -e
+          mkdir -p dist-out/target/release/bundle/nsis
+          cp "v1/apps/desktop/src-tauri/target/release/10RemoteHub.exe" dist-out/
+          cp v1/apps/desktop/src-tauri/target/release/bundle/nsis/*.exe dist-out/target/release/bundle/nsis/ || true
+          cp ci/fiber0d-cmzdb30.patch dist-out/
+          git --no-pager diff > dist-out/APPLIED-CHANGES.diff
+          cd dist-out && 7z a ../RemoteHub-cmzdb30-unsigned.zip .
 
-      - name: Collect build artifact
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: remotehub-core-patched
-          path: v1/target/release/libremotehub_core.rlib
-          if-no-files-found: warn
+          name: RemoteHub-cmzdb30-unsigned
+          path: RemoteHub-cmzdb30-unsigned.zip
+          if-no-files-found: error
+
+      - name: Publish release asset
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: cmzdb30-build-${{ github.run_number }}
+          name: "10RemoteHub cmzdb30 test build #${{ github.run_number }}"
+          prerelease: true
+          body: |
+            0416:0300 / CMZDB30_B304_1601_R01_11588 的 FIBER0D 语音补丁测试构建。
+            未签名，仅供本机测试；远程麦克风档依赖 0xF8 语音键 + 0xFC G.722.1 音频通路。
+          files: RemoteHub-cmzdb30-unsigned.zip

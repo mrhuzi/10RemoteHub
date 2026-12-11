@@ -67,7 +67,7 @@ jobs:
 
       - uses: pnpm/action-setup@v4
         with:
-          version: 9
+          version: 10
 
       - uses: actions/setup-node@v4
         with:
@@ -83,7 +83,7 @@ jobs:
 
       - name: Install frontend deps
         working-directory: v1/apps/desktop
-        run: pnpm install --frozen-lockfile
+        run: pnpm install
 
       - name: Build desktop app (NSIS + exe)
         working-directory: v1/apps/desktop
@@ -93,9 +93,10 @@ jobs:
         shell: bash
         run: |
           set -e
-          mkdir -p dist-out/target/release/bundle/nsis
+          mkdir -p dist-out
           cp "v1/apps/desktop/src-tauri/target/release/10RemoteHub.exe" dist-out/
-          cp v1/apps/desktop/src-tauri/target/release/bundle/nsis/*.exe dist-out/target/release/bundle/nsis/ || true
+          mkdir -p dist-out/bundle-nsis
+          cp v1/apps/desktop/src-tauri/target/release/bundle/nsis/*.exe dist-out/bundle-nsis/ || true
           cp ci/fiber0d-cmzdb30.patch dist-out/
           git --no-pager diff > dist-out/APPLIED-CHANGES.diff
           cd dist-out && 7z a ../RemoteHub-cmzdb30-unsigned.zip .

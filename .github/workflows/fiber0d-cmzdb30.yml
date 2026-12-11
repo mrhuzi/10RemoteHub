@@ -59,16 +59,34 @@ jobs:
         if: steps.fiber0d.outcome == 'failure'
         working-directory: v1
         run: |
+          grep -E "^test [^ ]+ ... FAILED" fiber0d.log | sed "s/^/::error title=failed-test::/" || true
           grep -E "^error(\[E[0-9]+\])?:" -A6 fiber0d.log | head -60 | sed "s/^/::error title=cargo::/" || true
           grep -A5 "panicked at" fiber0d.log | head -60 | sed "s/^/::error title=panic::/" || true
           exit 0
 
       - name: cargo test (all core)
+        id: allcore
         working-directory: v1
-        run: cargo test -p remotehub-core -- --skip "$SKIP_ASSET_TEST"
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cargo test -p remotehub-core -- --skip "$SKIP_ASSET_TEST" 2>&1 | tee allcore.log
+
+      - name: Surface all-core failures
+        if: steps.allcore.outcome == 'failure'
+        working-directory: v1
+        run: |
+          grep -E "^test [^ ]+ ... FAILED" allcore.log | sed "s/^/::error title=failed-test::/" || true
+          grep -E "^error(\[E[0-9]+\])?:" -A6 allcore.log | head -80 | sed "s/^/::error title=cargo::/" || true
+          grep -B4 -A10 "panicked at" allcore.log | head -160 | sed "s/^/::error title=panic::/" || true
+          exit 0
 
       - name: Fail if fiber0d suite failed
         if: steps.fiber0d.outcome == 'failure'
+        run: exit 1
+
+      - name: Fail if all-core failed
+        if: steps.allcore.outcome == 'failure'
         run: exit 1
 
   windows:

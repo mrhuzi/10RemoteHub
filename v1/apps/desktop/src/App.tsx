@@ -54,15 +54,18 @@ import {
   uninstallKeyTopUp,
   type KeyTopUpStatus,
   recoverCorruptConfig,
+  releaseWebviewMemory,
   saveLibrary,
   setAutostart,
   setOnboardingCompleted,
+  setReleaseWebviewOnClose,
   setUiLocale,
   setUpdateSettings,
   setVoiceHudEnabled,
   subscribeRuntimeEvents,
   subscribeTakeoverConfirm,
   subscribeUpdateProgress,
+  takePendingNavigate,
   testAction,
   triggerExclusiveTakeover,
   getUsbReceiverState,
@@ -486,6 +489,11 @@ export default function App() {
       setNavRequest((prev) => ({ target, seq: (prev?.seq ?? 0) + 1 }));
     }).then((fn) => {
       unlistenNavigate = fn;
+      void takePendingNavigate().then((pending) => {
+        if (pending) {
+          setNavRequest((prev) => ({ target: pending, seq: (prev?.seq ?? 0) + 1 }));
+        }
+      });
     });
     void subscribeRuntimeEvents((note) => {
       if (note.type === "toast") {
@@ -1838,7 +1846,9 @@ export default function App() {
     }
     return (
       usbDetectedDevices.find(
-        (d) => d.needs_takeover || (d.vendor === 0x0416 && d.product === 0x0602)
+        (d) =>
+          d.needs_takeover ||
+          (d.vendor === 0x0416 && (d.product === 0x0602 || d.product === 0x0601))
       ) ??
       usbDetectedDevices[0] ??
       null
@@ -4268,6 +4278,82 @@ export default function App() {
                       }
                     }}
                   />
+                }
+              />
+
+              <SettingRow
+                title={SETTINGS_COPY.lowMemTitle}
+                description={
+                  configLoadError
+                    ? tr(
+                        "当前配置文件处于损坏只读保护状态，请先备份恢复原配置后再修改界面设置。",
+                        "Config is in read-only recovery mode — back up and reset before changing UI settings."
+                      )
+                    : SETTINGS_COPY.lowMemDesc
+                }
+                control={
+                  <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                    <button
+                      type="button"
+                      className="rh-btn is-sm"
+                      onClick={async () => {
+                        try {
+                          const ok = await releaseWebviewMemory();
+                          if (!ok) {
+                            tell(
+                              tr(
+                                "正在下载更新包，下载完成后即可释放界面内存。",
+                                "Update download in progress; UI memory can be released once it finishes."
+                              )
+                            );
+                          }
+                        } catch (err) {
+                          tell(localizeBackendMessage(String(err)), true);
+                        }
+                      }}
+                    >
+                      {tr("立即释放界面", "Release UI Now")}
+                    </button>
+                    <ToggleSwitch
+                      checked={library?.settings?.release_webview_on_close !== false}
+                      disabled={Boolean(configLoadError)}
+                      ariaLabel={SETTINGS_COPY.lowMemTitle}
+                      onChange={async (checked) => {
+                        try {
+                          await setReleaseWebviewOnClose(checked);
+                          setLibrary((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  settings: {
+                                    ...(prev.settings ?? {}),
+                                    release_webview_on_close: checked,
+                                  },
+                                }
+                              : prev
+                          );
+                          tell(
+                            checked
+                              ? tr(
+                                  "已开启省内存模式：关闭窗口时自动释放界面内存",
+                                  "Low-memory mode enabled: UI memory will be released when window closes"
+                                )
+                              : tr(
+                                  "已关闭省内存模式：关闭窗口仅隐藏以便秒开",
+                                  "Low-memory mode disabled: closing window hides it for instant reopen"
+                                )
+                          );
+                        } catch (err) {
+                          tell(
+                            tf("保存失败：{err}", "Save failed: {err}", {
+                              err: localizeBackendMessage(String(err)),
+                            }),
+                            true
+                          );
+                        }
+                      }}
+                    />
+                  </div>
                 }
               />
 

@@ -300,14 +300,22 @@ export function AddRemoteModal({
     voicePromptStage === "voice_marked_next" ||
     voicePromptStage === "no_voice_next";
 
-  const isReceiver0416 = Boolean(
-    (selected &&
-      ((selected.vendor === 0x0416 && selected.product === 0x0602) ||
-        selected.voice_protocol === "usb-0416-0602")) ||
-      connections.some((c) => c.vendor === 0x0416 && c.product === 0x0602) ||
-      editingRemote?.voice_protocol === "usb-0416-0602" ||
-      editingRemote?.connections.some((c) => c.vendor === 0x0416 && c.product === 0x0602)
+  const isReceiver0601 = Boolean(
+    (selected && selected.vendor === 0x0416 && selected.product === 0x0601) ||
+      connections.some((c) => c.vendor === 0x0416 && c.product === 0x0601) ||
+      editingRemote?.connections.some((c) => c.vendor === 0x0416 && c.product === 0x0601)
   );
+
+  const isReceiver0416 =
+    !isReceiver0601 &&
+    Boolean(
+      (selected &&
+        ((selected.vendor === 0x0416 && selected.product === 0x0602) ||
+          selected.voice_protocol === "usb-0416-0602")) ||
+        connections.some((c) => c.vendor === 0x0416 && c.product === 0x0602) ||
+        editingRemote?.voice_protocol === "usb-0416-0602" ||
+        editingRemote?.connections.some((c) => c.vendor === 0x0416 && c.product === 0x0602)
+    );
 
   // Focus main dialog once on mount (never steal focus back when nested alertdialog opens!)
   useEffect(() => {

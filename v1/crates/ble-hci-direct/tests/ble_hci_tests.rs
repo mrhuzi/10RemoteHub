@@ -839,3 +839,22 @@ fn acl_fragments_are_reassembled_into_whole_l2cap_pdus() {
     assert!(out.is_empty());
     assert_eq!(notes.len(), 1);
 }
+
+#[test]
+fn fiber0d_cmd_write_picks_request_only_when_write_without_response_is_absent() {
+    use remotehub_ble_hci_direct::encode_fiber0d_cmd_write;
+    // Feature report advertising Read(0x02)|Write(0x08) without Write Without Response(0x04) -> Write Request (0x12).
+    let (req_pdu, is_req) = encode_fiber0d_cmd_write(0x003B, Some(0x0A), &[0x01]);
+    assert!(is_req);
+    assert_eq!(req_pdu, vec![0x12, 0x3B, 0x00, 0x01]);
+
+    // Standard FIBER0D advertising Write Without Response(0x04) (with or without Write 0x08) -> Write Command (0x52).
+    let (cmd_pdu, is_req) = encode_fiber0d_cmd_write(0x003B, Some(0x0E), &[0x01]);
+    assert!(!is_req);
+    assert_eq!(cmd_pdu, vec![0x52, 0x3B, 0x00, 0x01]);
+
+    // Unknown properties (legacy cached layout) -> Write Command (0x52).
+    let (legacy_pdu, is_req) = encode_fiber0d_cmd_write(0x003B, None, &[0x00]);
+    assert!(!is_req);
+    assert_eq!(legacy_pdu, vec![0x52, 0x3B, 0x00, 0x00]);
+}

@@ -6,7 +6,9 @@
 //! - Plain-language `VoicePreset` and `MicSource` replace stacked low-level voice flags in UI.
 
 use crate::nine_key::validate_bindings;
-use crate::protocols::{HID_MSBC_VOICE_KEY_USAGE, RECEIVER_0416_0602, VoiceProtocolId};
+use crate::protocols::{
+    HID_MSBC_VOICE_KEY_USAGE, RECEIVER_0416_0602, VoiceProtocolId, is_usb_0416_receiver,
+};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1957,7 +1959,7 @@ pub struct Connection {
 impl Connection {
     pub fn is_bundled_receiver(&self) -> bool {
         self.transport == ConnectionTransport::Usb
-            && (self.vendor, self.product) == RECEIVER_0416_0602
+            && is_usb_0416_receiver(self.vendor, self.product)
     }
 
     /// A Bluetooth connection whose units name a peer address belongs to a remote paired to our

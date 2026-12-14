@@ -139,6 +139,15 @@ pub unsafe extern "C" fn Java_org_remotehub_android_core_NativeBridge_feedUsbKey
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_org_remotehub_android_core_NativeBridge_initUsb0416(
+    _env: JniEnvPtr,
+    _cls: JObject,
+    product_id: JInt,
+) {
+    session().init_usb_0416((product_id & 0xFFFF) as u16);
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn Java_org_remotehub_android_core_NativeBridge_usb0416ReadyFrame(
     env: JniEnvPtr,
     _cls: JObject,

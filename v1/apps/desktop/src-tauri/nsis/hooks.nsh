@@ -35,7 +35,14 @@
     DetailPrint "正在检查并准备遥控器专属接收组件..."
     nsExec::ExecToLog '"$INSTDIR\10RemoteHubDriverService.exe" --install-takeover --vid 0416 --pid 0602 --best-effort'
     Pop $0
-    IntCmp $0 0 _rh_takeover_ok _rh_takeover_fail _rh_takeover_fail
+    nsExec::ExecToLog '"$INSTDIR\10RemoteHubDriverService.exe" --install-takeover --vid 0416 --pid 0601 --best-effort'
+    Pop $1
+    IntCmp $0 0 _rh_takeover_check_0601 _rh_takeover_fail _rh_takeover_fail
+    _rh_takeover_check_0601:
+      IntCmp $1 0 _rh_takeover_ok _rh_takeover_fail_0601 _rh_takeover_fail_0601
+    _rh_takeover_fail_0601:
+      StrCpy $0 $1
+      Goto _rh_takeover_fail
     _rh_takeover_ok:
       DetailPrint "接收器组件检查已完成。"
       Goto _rh_after_takeover

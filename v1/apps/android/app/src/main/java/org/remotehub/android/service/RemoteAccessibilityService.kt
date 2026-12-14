@@ -2,6 +2,7 @@ package org.remotehub.android.service
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.app.ActivityManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -17,6 +18,9 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
+import android.hardware.usb.UsbConstants
+import android.hardware.usb.UsbManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -24,8 +28,10 @@ import android.os.Looper
 import android.os.SystemClock
 import android.text.TextPaint
 import android.text.TextUtils
+import android.util.DisplayMetrics
 import android.util.Log
 import android.util.TypedValue
+import android.view.Display
 import android.view.Gravity
 import android.view.InputDevice
 import android.view.KeyEvent
@@ -47,6 +53,8 @@ import org.remotehub.android.core.NineKeyDictionary
 import org.remotehub.android.core.NineKeyMode
 import org.remotehub.android.core.UiBoxCandidate
 import org.remotehub.android.core.UiElementSelector
+import org.remotehub.android.core.isTelevisionDevice
+import org.remotehub.android.core.isTvUiNavigationKey
 import java.io.File
 
 /**
@@ -62,6 +70,46 @@ class RemoteAccessibilityService : AccessibilityService() {
     companion object {
         /** Length of each continuable segment while holding a point; bounds the release latency. */
         private const val HOLD_SEGMENT_MS = 200L
+        /** Fallback fixed long-press duration on Android 7.0/7.1 (API 24-25) where continuable strokes do not exist. */
+        private const val LEGACY_HOLD_DURATION_MS = 1_200L
+        /** Inactivity timeout before auto-hiding virtual cursor summoned by LAN touchpad / air-mouse. */
+        const val TOUCHPAD_CURSOR_AUTO_HIDE_MS = 4_000L
+
+        /** Adaptive cursor redraw interval: 30fps on low-RAM TVs (fewer Binder IPCs), 60fps on normal devices. */
+        fun computeCursorFrameIntervalMs(isLowRam: Boolean): Long = if (isLowRam) 33L else 16L
+
+        /** True on Android 8.0+ (API 26) where release-controlled continuable gestures are supported. */
+        val supportsContinuableHold: Boolean
+            get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+
+        /** True on Android 11+ (API 30) where gestures & overlays can target external DeX / desktop displays. */
+        val supportsMultiDisplayControl: Boolean
+            get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+
+        /** Pure display-selection rule for DeX / external desktop modes (unit-testable). */
+        internal fun selectPreferredDisplayId(
+            focusedDisplayId: Int?,
+            lastActiveDisplayId: Int,
+            onlineDisplayIds: Set<Int>,
+            appWindowDisplayIds: List<Int>,
+        ): Int {
+            if (focusedDisplayId != null && focusedDisplayId in onlineDisplayIds) {
+                return focusedDisplayId
+            }
+            if (lastActiveDisplayId != Display.DEFAULT_DISPLAY && lastActiveDisplayId in onlineDisplayIds) {
+                return lastActiveDisplayId
+            }
+            val externalAppDisplay = appWindowDisplayIds.firstOrNull {
+                it != Display.DEFAULT_DISPLAY && it in onlineDisplayIds
+            }
+            if (externalAppDisplay != null) {
+                return externalAppDisplay
+            }
+            if (lastActiveDisplayId in onlineDisplayIds) {
+                return lastActiveDisplayId
+            }
+            return Display.DEFAULT_DISPLAY
+        }
 
         data class HudRow(
             val keyName: String,
@@ -135,6 +183,13 @@ class RemoteAccessibilityService : AccessibilityService() {
 
         @Volatile
         var activeRemoteName: String = ""
+
+        /** Plugged-in USB HID `(vendorId shl 16) | productId` keys for reliable Android <= 9 identification. */
+        @Volatile
+        var connectedUsbVidPids: Set<Long> = emptySet()
+
+        internal fun usbVidPidKey(vendorId: Int, productId: Int): Long =
+            (vendorId.toLong() shl 16) or (productId.toLong() and 0xffffL)
 
         @Volatile
         var suppressedKeyCodes: Set<Int> = emptySet()
@@ -274,6 +329,8 @@ class RemoteAccessibilityService : AccessibilityService() {
         private val INTERNAL_KEYPAD_PATTERNS = listOf(
             "gpio", "pmic", "qpnp", "mtk-kpd", "sec_key", "sec_touchkey",
             "qwerty", "generic", "virtual", "built-in", "internal", "touchscreen", "power",
+            "aml_keypad", "aml_vkeypad", "adc_keypad", "cec_input", "sim-kb", "sim-mouse",
+            "sunxi", "rockchip", "hisilicon",
         )
 
         internal fun isVerifiedExternalRemote(
@@ -283,10 +340,16 @@ class RemoteAccessibilityService : AccessibilityService() {
             deviceId: Int,
             deviceName: String?,
             connectedRemoteName: String,
+            vendorId: Int = 0,
+            productId: Int = 0,
+            connectedUsbIds: Set<Long> = emptySet(),
         ): Boolean {
             if (deviceId <= 0 || isVirtual) return false
             if (apiLevel >= Build.VERSION_CODES.Q) {
                 return isExternal
+            }
+            if (vendorId > 0 && productId > 0 && connectedUsbIds.contains(usbVidPidKey(vendorId, productId))) {
+                return true
             }
             val clean = deviceName?.trim().orEmpty()
             if (clean.isEmpty()) return false
@@ -296,9 +359,17 @@ class RemoteAccessibilityService : AccessibilityService() {
             }
             val expected = connectedRemoteName.trim()
             if (expected.isNotEmpty() && !expected.contains(":")) {
-                return lower == expected.lowercase() || lower.contains(expected.lowercase())
+                if (lower == expected.lowercase() || lower.contains(expected.lowercase())) return true
             }
-            return lower.contains("remote") || lower.contains("ble") || lower.contains("bt") || lower.contains("hid")
+            if (lower.contains("remote") || lower.contains("ble") || lower.contains("bt") ||
+                lower.contains("hid") || lower.contains("usb") || lower.contains("2.4g") ||
+                lower.contains("airmouse") || lower.contains("flymouse")
+            ) {
+                return true
+            }
+            // On Android 7-9 without InputDevice.isExternal, real USB / Bluetooth HID receivers
+            // expose a non-SoC vendor/product pair (built-in keypads use vendorId 0 or 1).
+            return vendorId > 1 && productId > 0
         }
 
         internal fun shouldInterceptKeyEvent(
@@ -327,12 +398,17 @@ class RemoteAccessibilityService : AccessibilityService() {
     private var holdStartedAtMs: Long = 0L
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    @Volatile
+    private var activeDisplayId: Int = Display.DEFAULT_DISPLAY
+
     private var pickerTargetView: View? = null
     private var pickerBarView: View? = null
+    private var pickerWindowManager: WindowManager? = null
     private var pickerTargetParams: WindowManager.LayoutParams? = null
     private var pickerCenterX: Float = 0f
     private var pickerCenterY: Float = 0f
     private var touchFeedbackView: View? = null
+    private var touchFeedbackWindowManager: WindowManager? = null
 
     // Virtual Mouse / Cursor Mode state
     private val cursorLock = Any()
@@ -341,23 +417,92 @@ class RemoteAccessibilityService : AccessibilityService() {
     private var cursorOverlayView: View? = null
     private var cursorOverlayParams: WindowManager.LayoutParams? = null
     private var cursorHintView: View? = null
+    private var cursorWindowManager: WindowManager? = null
+    private var cursorDisplayId: Int = Display.DEFAULT_DISPLAY
     private var cursorX: Float = -1f
     private var cursorY: Float = -1f
     private var cursorMoveStartMs: Long = 0L
     private var cursorClickPulseUntilMs: Long = 0L
     private var cursorTickerRunning: Boolean = false
+    private var cursorAutoHideFromTouchpad: Boolean = false
+    private var pendingTouchpadDx: Float = 0f
+    private var pendingTouchpadDy: Float = 0f
+    private var touchpadFlushScheduled: Boolean = false
+    private var lastTouchpadFlushMs: Long = 0L
+    private var cachedIsLowRam: Boolean? = null
+    private var lastWheelSwipeMs: Long = 0L
+    private val touchpadCursorAutoHideRunnable = Runnable {
+        if (cursorAutoHideFromTouchpad && cursorModeActive) {
+            cursorAutoHideFromTouchpad = false
+            setCursorMode(false)
+        }
+    }
+    private val touchpadCursorFlushRunnable = Runnable {
+        flushPendingTouchpadMoveOnMain()
+    }
+
+    private fun isLowRamDeviceCached(): Boolean {
+        cachedIsLowRam?.let { return it }
+        val low = runCatching {
+            (getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager)?.isLowRamDevice == true
+        }.getOrDefault(false)
+        cachedIsLowRam = low
+        return low
+    }
+
+    private fun scheduleTouchpadCursorAutoHide() {
+        mainHandler.removeCallbacks(touchpadCursorAutoHideRunnable)
+        mainHandler.postDelayed(touchpadCursorAutoHideRunnable, TOUCHPAD_CURSOR_AUTO_HIDE_MS)
+    }
+
+    private fun flushPendingTouchpadMoveOnMain() {
+        val dx: Float
+        val dy: Float
+        synchronized(cursorLock) {
+            dx = pendingTouchpadDx
+            dy = pendingTouchpadDy
+            pendingTouchpadDx = 0f
+            pendingTouchpadDy = 0f
+            touchpadFlushScheduled = false
+        }
+        if (dx == 0f && dy == 0f) return
+        val targetDisplayId = resolveActiveDisplayId()
+        cursorAutoHideFromTouchpad = true
+        if (!cursorModeActive) {
+            setCursorModeInternal(true, postShowOverlay = false)
+            showCursorOverlayInternal()
+        } else if (cursorDisplayId != targetDisplayId || cursorOverlayView == null) {
+            showCursorOverlayInternal()
+        } else if (cursorHintView != null) {
+            val wm = cursorWindowManager ?: getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+            cursorHintView?.let { v -> runCatching { wm?.removeViewImmediate(v) } }
+            cursorHintView = null
+        }
+        val (w, h) = getFullScreenSize(cursorDisplayId)
+        if (cursorX < 0f || cursorY < 0f) {
+            cursorX = w * 0.5f
+            cursorY = h * 0.5f
+        }
+        moveCursorByInternal(dx, dy, w, h)
+        lastTouchpadFlushMs = SystemClock.uptimeMillis()
+        scheduleTouchpadCursorAutoHide()
+    }
 
     // Universal Box-Navigation (TV-style spatial focus frame) & UI Element Picker state
     private val boxNavLock = Any()
     private val boxNavConsumedDownKeys = HashSet<Int>()
     private var boxNavOverlayView: View? = null
     private var boxNavHintView: TextView? = null
+    private var boxNavWindowManager: WindowManager? = null
+    private var boxNavDisplayId: Int = Display.DEFAULT_DISPLAY
     private var boxNavCurrentBox: UiBoxCandidate? = null
     private var boxNavClickPulseUntilMs: Long = 0L
     private var boxNavLastContentRefreshMs: Long = 0L
     private var uiElementPickerCanvasView: View? = null
     private var uiElementPickerBarView: View? = null
+    private var uiElementPickerWindowManager: WindowManager? = null
     private var targetFlashOverlayView: View? = null
+    private var targetFlashWindowManager: WindowManager? = null
 
     // Floating Key Cheat-Sheet HUD Overlay state
     private val hudLock = Any()
@@ -365,6 +510,7 @@ class RemoteAccessibilityService : AccessibilityService() {
     private var hudVisible: Boolean = false
     private var hudConsumedBackDown: Boolean = false
     private var hudOverlayView: View? = null
+    private var hudWindowManager: WindowManager? = null
 
     // Floating Nine-Key T9 Input Overlay state
     private val nineKeyLock = Any()
@@ -373,6 +519,7 @@ class RemoteAccessibilityService : AccessibilityService() {
         dictionaryProvider = { NineKeyDictionary.getOrLoad(applicationContext) },
     )
     private var nineKeyOverlayView: View? = null
+    private var nineKeyWindowManager: WindowManager? = null
     private var nineKeyModeBadgeView: TextView? = null
     private var nineKeyDraftView: TextView? = null
     private var nineKeyNoticeView: TextView? = null
@@ -433,8 +580,9 @@ class RemoteAccessibilityService : AccessibilityService() {
         globalRows: List<HudRow>,
     ) {
         hideHudOverlayInternal()
-        val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return
-        val (screenW, screenH) = getFullScreenSize()
+        val displayId = resolveActiveDisplayId()
+        val wm = windowManagerForDisplay(displayId) ?: return
+        val (screenW, screenH) = getFullScreenSize(displayId)
         val photoBmp: Bitmap? = photoPath?.takeIf { it.isNotBlank() && File(it).exists() }?.let {
             runCatching { BitmapFactory.decodeFile(it) }.getOrNull()
         }
@@ -682,6 +830,7 @@ class RemoteAccessibilityService : AccessibilityService() {
 
         runCatching {
             wm.addView(card, params)
+            hudWindowManager = wm
             hudOverlayView = card
             hudVisible = true
             card.animate()
@@ -866,9 +1015,10 @@ class RemoteAccessibilityService : AccessibilityService() {
     }
 
     private fun hideHudOverlayInternal() {
-        val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+        val wm = hudWindowManager ?: getSystemService(Context.WINDOW_SERVICE) as? WindowManager
         hudOverlayView?.let { v -> runCatching { wm?.removeViewImmediate(v) } }
         hudOverlayView = null
+        hudWindowManager = null
         hudVisible = false
     }
 
@@ -904,7 +1054,11 @@ class RemoteAccessibilityService : AccessibilityService() {
             }
             val heldMs = SystemClock.uptimeMillis() - startMs
             if (heldMs >= 130L) {
-                val (w, h) = getFullScreenSize()
+                val targetDisplayId = resolveActiveDisplayId()
+                if (targetDisplayId != cursorDisplayId && cursorOverlayView != null) {
+                    showCursorOverlayInternal()
+                }
+                val (w, h) = getFullScreenSize(cursorDisplayId)
                 val step = computeCursorFrameStepPx(heldMs - 130L, w, cursorSpeedScale)
                 var dx = 0f
                 var dy = 0f
@@ -931,15 +1085,31 @@ class RemoteAccessibilityService : AccessibilityService() {
     }
 
     fun setCursorMode(enabled: Boolean) {
+        setCursorModeInternal(enabled, postShowOverlay = true)
+    }
+
+    private fun setCursorModeInternal(enabled: Boolean, postShowOverlay: Boolean) {
         if (cursorModeActive == enabled) return
+        if (!enabled) {
+            cursorAutoHideFromTouchpad = false
+            mainHandler.removeCallbacks(touchpadCursorAutoHideRunnable)
+            mainHandler.removeCallbacks(touchpadCursorFlushRunnable)
+            synchronized(cursorLock) {
+                pendingTouchpadDx = 0f
+                pendingTouchpadDy = 0f
+                touchpadFlushScheduled = false
+            }
+        }
         if (enabled) {
             if (nineKeyActive) setNineKeyMode(false)
             if (boxNavModeActive) setBoxNavMode(false)
         }
         cursorModeActive = enabled
-        Log.d("10RemoteHub", "setCursorMode enabled=$enabled")
+        Log.d("10RemoteHub", "setCursorMode enabled=$enabled fromTouchpad=$cursorAutoHideFromTouchpad")
         if (enabled) {
-            mainHandler.post { showCursorOverlayInternal() }
+            if (postShowOverlay) {
+                mainHandler.post { showCursorOverlayInternal() }
+            }
         } else {
             synchronized(cursorLock) {
                 cursorHeldDirs.clear()
@@ -953,9 +1123,12 @@ class RemoteAccessibilityService : AccessibilityService() {
 
     private fun showCursorOverlayInternal() {
         hideCursorOverlayInternal()
-        val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return
-        val (screenW, screenH) = getFullScreenSize()
-        if (cursorX < 0f || cursorY < 0f) {
+        val displayId = resolveActiveDisplayId()
+        val wm = windowManagerForDisplay(displayId) ?: return
+        val (screenW, screenH) = getFullScreenSize(displayId)
+        val displayChanged = displayId != cursorDisplayId
+        cursorDisplayId = displayId
+        if (displayChanged || cursorX < 0f || cursorY < 0f) {
             cursorX = screenW * 0.5f
             cursorY = screenH * 0.5f
         } else {
@@ -1042,30 +1215,42 @@ class RemoteAccessibilityService : AccessibilityService() {
             y = (cursorY - tipOffset).toInt()
         }
 
-        val hintPill = TextView(this).apply {
-            text = "鼠标模式 · 方向键移 · 确定点 · 返回退出"
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            setPadding(dpToPx(12f), dpToPx(5f), dpToPx(12f), dpToPx(5f))
-            background = GradientDrawable().apply {
-                cornerRadius = dpToPx(99f).toFloat()
-                setColor(Color.argb(210, 17, 24, 39))
+        val showDpadHint = !cursorAutoHideFromTouchpad
+        val hintPill = if (showDpadHint) {
+            TextView(this).apply {
+                text = "鼠标模式 · 方向键移 · 确定点 · 返回退出"
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setPadding(dpToPx(12f), dpToPx(5f), dpToPx(12f), dpToPx(5f))
+                background = GradientDrawable().apply {
+                    cornerRadius = dpToPx(99f).toFloat()
+                    setColor(Color.argb(210, 17, 24, 39))
+                }
             }
+        } else {
+            null
         }
-        val hintParams = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            flags,
-            PixelFormat.TRANSLUCENT,
-        ).apply {
-            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = dpToPx(44f)
+        val hintParams = if (showDpadHint) {
+            WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                flags,
+                PixelFormat.TRANSLUCENT,
+            ).apply {
+                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                y = dpToPx(44f)
+            }
+        } else {
+            null
         }
 
         runCatching {
-            wm.addView(hintPill, hintParams)
+            if (hintPill != null && hintParams != null) {
+                wm.addView(hintPill, hintParams)
+            }
             wm.addView(pointerView, params)
+            cursorWindowManager = wm
             cursorHintView = hintPill
             cursorOverlayView = pointerView
             cursorOverlayParams = params
@@ -1073,12 +1258,13 @@ class RemoteAccessibilityService : AccessibilityService() {
     }
 
     private fun hideCursorOverlayInternal() {
-        val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+        val wm = cursorWindowManager ?: getSystemService(Context.WINDOW_SERVICE) as? WindowManager
         cursorOverlayView?.let { v -> runCatching { wm?.removeViewImmediate(v) } }
         cursorHintView?.let { v -> runCatching { wm?.removeViewImmediate(v) } }
         cursorOverlayView = null
         cursorOverlayParams = null
         cursorHintView = null
+        cursorWindowManager = null
     }
 
     private fun moveCursorByInternal(dx: Float, dy: Float, screenW: Int, screenH: Int) {
@@ -1089,8 +1275,187 @@ class RemoteAccessibilityService : AccessibilityService() {
         val tipOffset = dpToPx(10f).toFloat()
         params.x = (cursorX - tipOffset).toInt()
         params.y = (cursorY - tipOffset).toInt()
-        val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return
+        val wm = cursorWindowManager ?: windowManagerForDisplay(cursorDisplayId) ?: return
         runCatching { wm.updateViewLayout(view, params) }
+    }
+
+    fun currentVirtualCursorPixels(): Pair<Float, Float> {
+        val displayId = if (cursorModeActive) cursorDisplayId else resolveActiveDisplayId()
+        val (w, h) = getFullScreenSize(displayId)
+        val x = if (cursorX >= 0f) cursorX.coerceIn(4f, (w - 4).toFloat()) else w * 0.5f
+        val y = if (cursorY >= 0f) cursorY.coerceIn(4f, (h - 4).toFloat()) else h * 0.5f
+        return x to y
+    }
+
+    /** Direct relative pointer movement for LAN phone-remote touchpad / air-mouse. */
+    fun moveVirtualCursorBy(dxPx: Float, dyPx: Float, fromTouchpad: Boolean = true) {
+        if (dxPx == 0f && dyPx == 0f) return
+        if (fromTouchpad) {
+            // Coalesce bursty 2.4G Wi-Fi packets into at most 1 WindowManager IPC per frame.
+            val frameMs = computeCursorFrameIntervalMs(isLowRamDeviceCached())
+            val shouldSchedule: Boolean
+            synchronized(cursorLock) {
+                pendingTouchpadDx += dxPx
+                pendingTouchpadDy += dyPx
+                shouldSchedule = !touchpadFlushScheduled
+                if (shouldSchedule) touchpadFlushScheduled = true
+            }
+            if (shouldSchedule) {
+                val elapsed = SystemClock.uptimeMillis() - lastTouchpadFlushMs
+                val delay = (frameMs - elapsed).coerceIn(0L, frameMs)
+                if (delay == 0L) {
+                    mainHandler.post(touchpadCursorFlushRunnable)
+                } else {
+                    mainHandler.postDelayed(touchpadCursorFlushRunnable, delay)
+                }
+            }
+            return
+        }
+        mainHandler.post {
+            val targetDisplayId = resolveActiveDisplayId()
+            if (!cursorModeActive) {
+                setCursorModeInternal(true, postShowOverlay = false)
+                showCursorOverlayInternal()
+            } else if (cursorDisplayId != targetDisplayId || cursorOverlayView == null) {
+                showCursorOverlayInternal()
+            }
+            val (w, h) = getFullScreenSize(cursorDisplayId)
+            if (cursorX < 0f || cursorY < 0f) {
+                cursorX = w * 0.5f
+                cursorY = h * 0.5f
+            }
+            moveCursorByInternal(dxPx, dyPx, w, h)
+        }
+    }
+
+    /** Tap or double-tap at the current virtual cursor coordinates with visual pulse feedback. */
+    fun clickVirtualCursor(clicks: Int = 1) {
+        mainHandler.post {
+            mainHandler.removeCallbacks(touchpadCursorFlushRunnable)
+            flushPendingTouchpadMoveOnMain()
+            val targetDisplayId = if (cursorModeActive) cursorDisplayId else resolveActiveDisplayId()
+            val (tx, ty) = currentVirtualCursorPixels()
+            cursorClickPulseUntilMs = SystemClock.uptimeMillis() + 240L
+            cursorOverlayView?.invalidate()
+            if (clicks >= 2) {
+                val p1 = Path().apply { moveTo(tx, ty) }
+                val p2 = Path().apply { moveTo(tx, ty) }
+                val s1 = GestureDescription.StrokeDescription(p1, 0, 40)
+                val s2 = GestureDescription.StrokeDescription(p2, 90, 40)
+                dispatchGestureOnDisplay(
+                    GestureDescription.Builder().addStroke(s1).addStroke(s2),
+                    displayId = targetDisplayId,
+                )
+            } else {
+                performTapAtPixels(tx, ty, targetDisplayId)
+            }
+            if (cursorAutoHideFromTouchpad) {
+                scheduleTouchpadCursorAutoHide()
+            }
+        }
+    }
+
+    /** Continuous finger drag gesture from (fromX, fromY) to (toX, toY), API 24+ safe. */
+    fun performDragPixels(fromX: Float, fromY: Float, toX: Float, toY: Float, durationMs: Long = 260L) {
+        val displayId = if (cursorModeActive) cursorDisplayId else resolveActiveDisplayId()
+        val (w, h) = getFullScreenSize(displayId)
+        val sx = fromX.coerceIn(4f, (w - 4).toFloat())
+        val sy = fromY.coerceIn(4f, (h - 4).toFloat())
+        val ex = toX.coerceIn(4f, (w - 4).toFloat())
+        val ey = toY.coerceIn(4f, (h - 4).toFloat())
+        val path = Path().apply {
+            moveTo(sx, sy)
+            lineTo(ex, ey)
+        }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(80L, 800L))
+        dispatchGestureOnDisplay(GestureDescription.Builder().addStroke(stroke), displayId = displayId)
+        if (cursorAutoHideFromTouchpad && cursorModeActive) {
+            mainHandler.post { scheduleTouchpadCursorAutoHide() }
+        }
+    }
+
+    /** Translate touchpad two-finger scroll / mouse wheel deltas into throttled natural swipes. */
+    fun performWheelSwipe(dx: Int, dy: Int) {
+        val now = SystemClock.uptimeMillis()
+        if (now - lastWheelSwipeMs < 130L) return
+        lastWheelSwipeMs = now
+        val displayId = if (cursorModeActive) cursorDisplayId else resolveActiveDisplayId()
+        val (w, h) = getFullScreenSize(displayId)
+        val cx = if (cursorModeActive && cursorX > 0f) cursorX.coerceIn(w * 0.15f, w * 0.85f) else w * 0.5f
+        val cy = if (cursorModeActive && cursorY > 0f) cursorY.coerceIn(h * 0.25f, h * 0.75f) else h * 0.5f
+        val path = Path()
+        if (kotlin.math.abs(dy) >= kotlin.math.abs(dx)) {
+            val mag = (h * (0.14f + (kotlin.math.abs(dy).coerceAtMost(240) / 240f) * 0.22f))
+                .coerceIn(h * 0.12f, h * 0.38f)
+            val endY = (if (dy > 0) cy + mag else cy - mag).coerceIn(24f, (h - 24).toFloat())
+            path.moveTo(cx, cy)
+            path.lineTo(cx, endY)
+        } else {
+            val mag = (w * (0.16f + (kotlin.math.abs(dx).coerceAtMost(240) / 240f) * 0.24f))
+                .coerceIn(w * 0.14f, w * 0.42f)
+            val endX = (if (dx > 0) cx - mag else cx + mag).coerceIn(24f, (w - 24).toFloat())
+            path.moveTo(cx, cy)
+            path.lineTo(endX, cy)
+        }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, 170L)
+        dispatchGestureOnDisplay(GestureDescription.Builder().addStroke(stroke), displayId = displayId)
+        if (cursorAutoHideFromTouchpad && cursorModeActive) {
+            mainHandler.post { scheduleTouchpadCursorAutoHide() }
+        }
+    }
+
+    /** Directional navigation for phone remote D-pad keys. */
+    fun performDirectionalStep(direction: NavDirection) {
+        if (boxNavModeActive) {
+            mainHandler.post { stepBoxNavInDirectionInternal(direction) }
+            return
+        }
+        if (cursorModeActive && !cursorAutoHideFromTouchpad) {
+            val step = dpToPx(36f).toFloat()
+            when (direction) {
+                NavDirection.UP -> moveVirtualCursorBy(0f, -step, fromTouchpad = false)
+                NavDirection.DOWN -> moveVirtualCursorBy(0f, step, fromTouchpad = false)
+                NavDirection.LEFT -> moveVirtualCursorBy(-step, 0f, fromTouchpad = false)
+                NavDirection.RIGHT -> moveVirtualCursorBy(step, 0f, fromTouchpad = false)
+            }
+            return
+        }
+        if (cursorModeActive && cursorAutoHideFromTouchpad) {
+            setCursorMode(false)
+        }
+        when (direction) {
+            NavDirection.UP -> performScroll(up = true)
+            NavDirection.DOWN -> performScroll(up = false)
+            NavDirection.LEFT -> performSwipeHorizontal(toLeft = false)
+            NavDirection.RIGHT -> performSwipeHorizontal(toLeft = true)
+        }
+    }
+
+    fun deleteCharInFocusedInput(): Boolean = deleteCharFromFocusedInput()
+
+    fun performFocusedNodeAction(action: Int): Boolean {
+        val node = findFocusedEditableNode() ?: return false
+        return try {
+            node.performAction(action)
+        } finally {
+            @Suppress("DEPRECATION")
+            node.recycle()
+        }
+    }
+
+    fun selectAllInFocusedInput(): Boolean {
+        val node = findFocusedEditableNode() ?: return false
+        return try {
+            val len = node.text?.length ?: return false
+            val args = Bundle().apply {
+                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)
+                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, len)
+            }
+            node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, args)
+        } finally {
+            @Suppress("DEPRECATION")
+            node.recycle()
+        }
     }
 
     /** Entry point for exclusive USB OTG / BLE HID remotes to drive Virtual Mouse smoothly. */
@@ -1158,7 +1523,11 @@ class RemoteAccessibilityService : AccessibilityService() {
                     }
                     // Immediate crisp micro-step on first press for pinpoint accuracy!
                     mainHandler.post {
-                        val (w, h) = getFullScreenSize()
+                        val targetDisplayId = resolveActiveDisplayId()
+                        if (targetDisplayId != cursorDisplayId && cursorOverlayView != null) {
+                            showCursorOverlayInternal()
+                        }
+                        val (w, h) = getFullScreenSize(cursorDisplayId)
                         val nudge = (w * 0.022f * cursorSpeedScale.coerceIn(0.4f, 2.2f)).coerceIn(14f, 44f)
                         val dx = when (kc) {
                             KeyEvent.KEYCODE_DPAD_LEFT -> -nudge
@@ -1495,8 +1864,9 @@ class RemoteAccessibilityService : AccessibilityService() {
 
     private fun showNineKeyOverlayInternal() {
         hideNineKeyOverlayInternal()
-        val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return
-        val (screenW, _) = getFullScreenSize()
+        val displayId = resolveActiveDisplayId()
+        val wm = windowManagerForDisplay(displayId) ?: return
+        val (screenW, _) = getFullScreenSize(displayId)
         val cardWidth = (screenW * 0.94f).toInt().coerceAtMost(dpToPx(416f))
 
         // Luminous Apple Light Frosted Glass card (matching our HUD aesthetic)
@@ -1762,6 +2132,7 @@ class RemoteAccessibilityService : AccessibilityService() {
         card.scaleY = 0.96f
         runCatching {
             wm.addView(card, params)
+            nineKeyWindowManager = wm
             nineKeyOverlayView = card
             nineKeyModeBadgeView = modeBadge
             nineKeyDraftView = draftTv
@@ -1923,9 +2294,10 @@ class RemoteAccessibilityService : AccessibilityService() {
     }
 
     private fun hideNineKeyOverlayInternal() {
-        val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+        val wm = nineKeyWindowManager ?: getSystemService(Context.WINDOW_SERVICE) as? WindowManager
         nineKeyOverlayView?.let { v -> runCatching { wm?.removeViewImmediate(v) } }
         nineKeyOverlayView = null
+        nineKeyWindowManager = null
         nineKeyModeBadgeView = null
         nineKeyDraftView = null
         nineKeyNoticeView = null
@@ -1934,10 +2306,10 @@ class RemoteAccessibilityService : AccessibilityService() {
         nineKeyCellViews.clear()
     }
 
-    private fun showTouchFeedbackDot(x: Float, y: Float) {
+    private fun showTouchFeedbackDot(x: Float, y: Float, displayId: Int = resolveActiveDisplayId()) {
         mainHandler.post {
             hideTouchFeedbackDotInternal()
-            val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return@post
+            val wm = windowManagerForDisplay(displayId) ?: return@post
             val sz = dpToPx(36f)
             val dot = object : View(this) {
                 private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1971,6 +2343,7 @@ class RemoteAccessibilityService : AccessibilityService() {
             }
             runCatching {
                 wm.addView(dot, params)
+                touchFeedbackWindowManager = wm
                 touchFeedbackView = dot
             }
         }
@@ -1981,21 +2354,121 @@ class RemoteAccessibilityService : AccessibilityService() {
     }
 
     private fun hideTouchFeedbackDotInternal() {
-        val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+        val wm = touchFeedbackWindowManager ?: getSystemService(Context.WINDOW_SERVICE) as? WindowManager
         touchFeedbackView?.let { v -> runCatching { wm?.removeViewImmediate(v) } }
         touchFeedbackView = null
+        touchFeedbackWindowManager = null
     }
 
-    private fun getFullScreenSize(): Pair<Int, Int> {
-        val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+    /**
+     * Resolves which display currently holds the user's active window (phone default screen vs
+     * Samsung DeX / desktop-mode external monitor). Always returns [Display.DEFAULT_DISPLAY] on
+     * Android < 11 where multi-display accessibility gesture targeting is unavailable.
+     */
+    fun resolveActiveDisplayId(): Int {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            activeDisplayId = Display.DEFAULT_DISPLAY
+            return Display.DEFAULT_DISPLAY
+        }
+        val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        val onlineIds = runCatching { dm?.displays?.map { it.displayId }?.toSet() }
+            .getOrNull()
+            .orEmpty()
+        if (onlineIds.size <= 1) {
+            activeDisplayId = Display.DEFAULT_DISPLAY
+            return Display.DEFAULT_DISPLAY
+        }
+        val selfPkg = applicationContext.packageName
+        var focusedDisplayId: Int? = runCatching {
+            val root = rootInActiveWindow
+            val pkg = root?.packageName?.toString()?.trim().orEmpty()
+            if (pkg.isNotEmpty() && !isTransientOverlayPackage(pkg)) {
+                root?.window?.displayId
+            } else {
+                null
+            }
+        }.getOrNull()
+        val nonSelfAppDisplays = ArrayList<Int>(4)
+        val anyAppDisplays = ArrayList<Int>(4)
+        runCatching {
+            val byDisplay = windowsOnAllDisplays
+            for (i in 0 until byDisplay.size()) {
+                val dId = byDisplay.keyAt(i)
+                val list = byDisplay.valueAt(i) ?: continue
+                for (win in list) {
+                    if (win.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+                    val pkg = runCatching { win.root?.packageName?.toString()?.trim().orEmpty() }.getOrDefault("")
+                    if (win.isFocused && focusedDisplayId == null && !isTransientOverlayPackage(pkg)) {
+                        focusedDisplayId = dId
+                    }
+                    if (dId !in anyAppDisplays) anyAppDisplays.add(dId)
+                    if (pkg.isNotEmpty() && pkg != selfPkg && !isTransientOverlayPackage(pkg) && dId !in nonSelfAppDisplays) {
+                        nonSelfAppDisplays.add(dId)
+                    }
+                }
+            }
+        }
+        val chosen = selectPreferredDisplayId(
+            focusedDisplayId = focusedDisplayId,
+            lastActiveDisplayId = activeDisplayId,
+            onlineDisplayIds = onlineIds,
+            appWindowDisplayIds = if (nonSelfAppDisplays.isNotEmpty()) nonSelfAppDisplays else anyAppDisplays,
+        )
+        activeDisplayId = chosen
+        return chosen
+    }
+
+    private fun windowManagerForDisplay(displayId: Int = resolveActiveDisplayId()): WindowManager? {
+        if (displayId != Display.DEFAULT_DISPLAY && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+            val display = runCatching { dm?.getDisplay(displayId) }.getOrNull()
+            if (display != null) {
+                val extWm = runCatching {
+                    val ctx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        createWindowContext(display, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, null)
+                    } else {
+                        createDisplayContext(display)
+                    }
+                    ctx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+                }.getOrNull()
+                if (extWm != null) return extWm
+            }
+        }
+        return getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+    }
+
+    private fun getFullScreenSize(displayId: Int = resolveActiveDisplayId()): Pair<Int, Int> {
+        val wm = windowManagerForDisplay(displayId)
         if (wm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val bounds = wm.maximumWindowMetrics.bounds
-            if (bounds.width() > 0 && bounds.height() > 0) {
+            val bounds = runCatching { wm.maximumWindowMetrics.bounds }.getOrNull()
+            if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
                 return bounds.width() to bounds.height()
+            }
+        }
+        if (displayId != Display.DEFAULT_DISPLAY) {
+            val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+            val display = runCatching { dm?.getDisplay(displayId) }.getOrNull()
+            if (display != null) {
+                val extMetrics: DisplayMetrics? = runCatching { createDisplayContext(display).resources.displayMetrics }.getOrNull()
+                if (extMetrics != null && extMetrics.widthPixels > 0 && extMetrics.heightPixels > 0) {
+                    return extMetrics.widthPixels to extMetrics.heightPixels
+                }
             }
         }
         val dm = resources.displayMetrics
         return dm.widthPixels.coerceAtLeast(1) to dm.heightPixels.coerceAtLeast(1)
+    }
+
+    private fun dispatchGestureOnDisplay(
+        builder: GestureDescription.Builder,
+        displayId: Int = resolveActiveDisplayId(),
+        callback: GestureResultCallback? = null,
+        handler: Handler? = null,
+    ): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && displayId != Display.DEFAULT_DISPLAY) {
+            builder.setDisplayId(displayId)
+        }
+        return dispatchGesture(builder.build(), callback, handler)
     }
 
     private fun WindowManager.LayoutParams.enableFullScreenCutoutLayout(): WindowManager.LayoutParams = apply {
@@ -2029,11 +2502,12 @@ class RemoteAccessibilityService : AccessibilityService() {
     ) {
         mainHandler.post {
             hidePointPickerOverlayInternal()
-            val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: run {
+            val displayId = resolveActiveDisplayId()
+            val wm = windowManagerForDisplay(displayId) ?: run {
                 onCancel()
                 return@post
             }
-            val (screenW, screenH) = getFullScreenSize()
+            val (screenW, screenH) = getFullScreenSize(displayId)
             pickerCenterX = (initialNx.coerceIn(0.04f, 0.96f) * screenW)
             pickerCenterY = (initialNy.coerceIn(0.06f, 0.96f) * screenH)
 
@@ -2169,6 +2643,7 @@ class RemoteAccessibilityService : AccessibilityService() {
                 runCatching {
                     wm.addView(targetView, targetParams)
                     wm.addView(bar, barParams)
+                    pickerWindowManager = wm
                     pickerTargetView = targetView
                     pickerBarView = bar
                     pickerTargetParams = targetParams
@@ -2437,6 +2912,7 @@ class RemoteAccessibilityService : AccessibilityService() {
 
             runCatching {
                 wm.addView(bar, barParams)
+                pickerWindowManager = wm
                 pickerBarView = bar
                 syncStageUi()
             }.onFailure {
@@ -2451,11 +2927,12 @@ class RemoteAccessibilityService : AccessibilityService() {
     }
 
     private fun hidePointPickerOverlayInternal() {
-        val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+        val wm = pickerWindowManager ?: getSystemService(Context.WINDOW_SERVICE) as? WindowManager
         pickerTargetView?.let { v -> runCatching { wm?.removeViewImmediate(v) } }
         pickerBarView?.let { v -> runCatching { wm?.removeViewImmediate(v) } }
         pickerTargetView = null
         pickerBarView = null
+        pickerWindowManager = null
         pickerTargetParams = null
     }
 
@@ -2525,6 +3002,14 @@ class RemoteAccessibilityService : AccessibilityService() {
         if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
         val pkg = event.packageName?.toString()?.trim().orEmpty()
         if (pkg.isEmpty() || isTransientOverlayPackage(pkg)) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val eventDisplayId = runCatching {
+                event.source?.window?.displayId ?: rootInActiveWindow?.window?.displayId
+            }.getOrNull()
+            if (eventDisplayId != null) {
+                activeDisplayId = eventDisplayId
+            }
+        }
         if (pkg == currentForegroundPackage) {
             // Same-app sub-window / dialog opened or closed (e.g. comment drawer, popup): re-anchor gently after transition settles
             if (boxNavModeActive) {
@@ -2544,6 +3029,33 @@ class RemoteAccessibilityService : AccessibilityService() {
         clearAcceptedKeys()
     }
 
+    @Volatile
+    private var lastUsbScanMs: Long = 0L
+
+    private fun currentConnectedUsbIds(): Set<Long> {
+        val now = SystemClock.uptimeMillis()
+        val existing = connectedUsbVidPids
+        if (existing.isNotEmpty() && now - lastUsbScanMs < 2_000L) {
+            return existing
+        }
+        if (now - lastUsbScanMs < 1_500L) {
+            return existing
+        }
+        lastUsbScanMs = now
+        val scanned = runCatching {
+            val mgr = getSystemService(Context.USB_SERVICE) as? UsbManager ?: return@runCatching emptySet()
+            mgr.deviceList.values
+                .filter { d ->
+                    (d.vendorId == 0x0416 && (d.productId == 0x0602 || d.productId == 0x0601)) ||
+                        (0 until d.interfaceCount).any { d.getInterface(it).interfaceClass == UsbConstants.USB_CLASS_HID }
+                }
+                .map { usbVidPidKey(it.vendorId, it.productId) }
+                .toSet()
+        }.getOrDefault(existing)
+        connectedUsbVidPids = scanned
+        return scanned
+    }
+
     private fun isExternalRemoteDevice(event: KeyEvent): Boolean {
         if (event.deviceId <= 0) return false
         val device: InputDevice = event.device ?: return false
@@ -2552,6 +3064,11 @@ class RemoteAccessibilityService : AccessibilityService() {
         } else {
             false
         }
+        val usbIds = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            currentConnectedUsbIds()
+        } else {
+            emptySet()
+        }
         return isVerifiedExternalRemote(
             apiLevel = Build.VERSION.SDK_INT,
             isExternal = externalFlag,
@@ -2559,6 +3076,9 @@ class RemoteAccessibilityService : AccessibilityService() {
             deviceId = event.deviceId,
             deviceName = device.name,
             connectedRemoteName = activeRemoteName,
+            vendorId = device.vendorId,
+            productId = device.productId,
+            connectedUsbIds = usbIds,
         )
     }
 
@@ -2652,6 +3172,15 @@ class RemoteAccessibilityService : AccessibilityService() {
         if (external && handleCursorModeKeyEvent(event)) {
             return true
         }
+        // Prevent self-lockout on Android TV: while our own app UI is in foreground outside
+        // learning/overlay modes, let TV D-pad / OK / Back navigate our UI normally.
+        if (
+            isTelevisionDevice(applicationContext) &&
+            currentForegroundPackage == applicationContext.packageName &&
+            isTvUiNavigationKey(event.keyCode)
+        ) {
+            return false
+        }
         return processKeyEdge(
             enabled = interceptEnabled,
             isExternalDevice = external,
@@ -2665,48 +3194,139 @@ class RemoteAccessibilityService : AccessibilityService() {
         )
     }
 
-    fun performScroll(up: Boolean) {
-        val dm = resources.displayMetrics
-        val x = dm.widthPixels * 0.5f
-        val startY = dm.heightPixels * if (up) 0.30f else 0.74f
-        val endY = dm.heightPixels * if (up) 0.74f else 0.30f
-        val path = Path().apply {
-            moveTo(x, startY)
-            lineTo(x, endY)
-        }
-        val stroke = GestureDescription.StrokeDescription(path, 0, 220)
-        dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+    fun performScroll(
+        up: Boolean,
+        distancePercent: Int = org.remotehub.android.core.AndroidSwipeConfig.DEFAULT_VERTICAL_PERCENT,
+        noInertia: Boolean = false,
+    ) {
+        val displayId = resolveActiveDisplayId()
+        val (w, h) = getFullScreenSize(displayId)
+        val x = w * 0.5f
+        val track = org.remotehub.android.core.AndroidSwipeGeometry.verticalTrack(h, distancePercent, up)
+        val timing = org.remotehub.android.core.AndroidSwipeGeometry.timing(
+            distancePercent = distancePercent,
+            noInertia = noInertia,
+            apiLevel = Build.VERSION.SDK_INT,
+        )
+        dispatchSwipeGesture(
+            displayId = displayId,
+            startX = x,
+            startY = track.startPx,
+            endX = x,
+            endY = track.endPx,
+            screenW = w,
+            timing = timing,
+        )
     }
 
-    fun performSwipeHorizontal(toLeft: Boolean) {
-        val dm = resources.displayMetrics
-        val y = dm.heightPixels * 0.5f
-        val startX = dm.widthPixels * if (toLeft) 0.80f else 0.20f
-        val endX = dm.widthPixels * if (toLeft) 0.20f else 0.80f
-        val path = Path().apply {
-            moveTo(startX, y)
-            lineTo(endX, y)
+    fun performSwipeHorizontal(
+        toLeft: Boolean,
+        distancePercent: Int = org.remotehub.android.core.AndroidSwipeConfig.DEFAULT_HORIZONTAL_PERCENT,
+        noInertia: Boolean = false,
+    ) {
+        val displayId = resolveActiveDisplayId()
+        val (w, h) = getFullScreenSize(displayId)
+        val y = h * 0.5f
+        val track = org.remotehub.android.core.AndroidSwipeGeometry.horizontalTrack(w, distancePercent, toLeft)
+        val timing = org.remotehub.android.core.AndroidSwipeGeometry.timing(
+            distancePercent = distancePercent,
+            noInertia = noInertia,
+            apiLevel = Build.VERSION.SDK_INT,
+        )
+        dispatchSwipeGesture(
+            displayId = displayId,
+            startX = track.startPx,
+            startY = y,
+            endX = track.endPx,
+            endY = y,
+            screenW = w,
+            timing = timing,
+        )
+    }
+
+    private fun dispatchSwipeGesture(
+        displayId: Int,
+        startX: Float,
+        startY: Float,
+        endX: Float,
+        endY: Float,
+        screenW: Int,
+        timing: org.remotehub.android.core.AndroidSwipeGeometry.SwipeTiming,
+    ) {
+        val movePath = Path().apply {
+            moveTo(startX, startY)
+            lineTo(endX, endY)
         }
-        val stroke = GestureDescription.StrokeDescription(path, 0, 220)
-        dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+        if (timing.settleDurationMs > 0L && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            dispatchSteadySwipeApi26(
+                displayId = displayId,
+                movePath = movePath,
+                endX = endX,
+                endY = endY,
+                screenW = screenW,
+                moveDurationMs = timing.moveDurationMs,
+                settleDurationMs = timing.settleDurationMs,
+            )
+            return
+        }
+        val stroke = GestureDescription.StrokeDescription(movePath, 0L, timing.moveDurationMs)
+        dispatchGestureOnDisplay(GestureDescription.Builder().addStroke(stroke), displayId = displayId)
+    }
+
+    /**
+     * Inertia-free swipe on API 26+: drags with `willContinue = true`, then chains a tiny 1 px
+     * non-zero settle stroke (`~110 ms`) before lifting so Android's VelocityTracker drops release
+     * velocity well below `minimumFlingVelocity` (and non-zero length prevents Android 16 / HyperOS
+     * from cancelling the continued stroke).
+     */
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.O)
+    private fun dispatchSteadySwipeApi26(
+        displayId: Int,
+        movePath: Path,
+        endX: Float,
+        endY: Float,
+        screenW: Int,
+        moveDurationMs: Long,
+        settleDurationMs: Long,
+    ) {
+        val moveStroke = GestureDescription.StrokeDescription(movePath, 0L, moveDurationMs, true)
+        dispatchGestureOnDisplay(
+            GestureDescription.Builder().addStroke(moveStroke),
+            displayId = displayId,
+            callback = object : GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) {
+                    val settleEndX = if (endX + 1f <= screenW - 2f) endX + 1f else (endX - 1f).coerceAtLeast(2f)
+                    val settlePath = Path().apply {
+                        moveTo(endX, endY)
+                        lineTo(settleEndX, endY)
+                    }
+                    val settleStroke = moveStroke.continueStroke(settlePath, 0L, settleDurationMs, false)
+                    dispatchGestureOnDisplay(
+                        GestureDescription.Builder().addStroke(settleStroke),
+                        displayId = displayId,
+                    )
+                }
+            },
+        )
     }
 
     fun performTapCenter() = performTapNormalized(0.5f, 0.5f)
 
     fun performTapNormalized(nx: Float, ny: Float) {
-        val (w, h) = getFullScreenSize()
+        val displayId = resolveActiveDisplayId()
+        val (w, h) = getFullScreenSize(displayId)
         val x = (nx.coerceIn(0.02f, 0.98f) * w)
         val y = (ny.coerceIn(0.02f, 0.98f) * h)
-        performTapAtPixels(x, y)
+        performTapAtPixels(x, y, displayId)
     }
 
-    fun performTapAtPixels(px: Float, py: Float) {
-        val (w, h) = getFullScreenSize()
+    fun performTapAtPixels(px: Float, py: Float, displayId: Int = resolveActiveDisplayId()) {
+        val (w, h) = getFullScreenSize(displayId)
         val x = px.coerceIn(2f, (w - 2).toFloat())
         val y = py.coerceIn(2f, (h - 2).toFloat())
         val path = Path().apply { moveTo(x, y) }
         val stroke = GestureDescription.StrokeDescription(path, 0, 45)
-        dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+        dispatchGestureOnDisplay(GestureDescription.Builder().addStroke(stroke), displayId = displayId)
     }
 
     /**
@@ -2717,10 +3337,11 @@ class RemoteAccessibilityService : AccessibilityService() {
     fun isHoldingPoint(): Boolean = synchronized(holdLock) { holdActive }
 
     fun startHoldPoint(nx: Float, ny: Float) {
-        val (w, h) = getFullScreenSize()
+        val displayId = resolveActiveDisplayId()
+        val (w, h) = getFullScreenSize(displayId)
         val x = (nx.coerceIn(0.02f, 0.98f) * w)
         val y = (ny.coerceIn(0.02f, 0.98f) * h)
-        Log.d("10RemoteHub", "startHoldPoint nx=$nx ny=$ny -> px=($x,$y) screen=($w,$h)")
+        Log.d("10RemoteHub", "startHoldPoint nx=$nx ny=$ny -> px=($x,$y) screen=($w,$h) display=$displayId")
         val sessionId: Long
         synchronized(holdLock) {
             holdSessionId += 1L
@@ -2728,13 +3349,45 @@ class RemoteAccessibilityService : AccessibilityService() {
             holdActive = true
             holdStartedAtMs = System.currentTimeMillis()
         }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            // Android 7.0/7.1 (API 24-25) lacks continuable StrokeDescription(willContinue);
+            // fall back cleanly to a fixed long-press gesture instead of crashing.
+            val path = Path().apply { moveTo(x, y) }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, LEGACY_HOLD_DURATION_MS)
+            val ok = dispatchGestureOnDisplay(
+                GestureDescription.Builder().addStroke(stroke),
+                displayId = displayId,
+                callback = object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        synchronized(holdLock) {
+                            if (sessionId == holdSessionId) holdActive = false
+                        }
+                        hideTouchFeedbackDot()
+                    }
+
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        synchronized(holdLock) {
+                            if (sessionId == holdSessionId) holdActive = false
+                        }
+                        hideTouchFeedbackDot()
+                    }
+                },
+            )
+            if (!ok) {
+                synchronized(holdLock) {
+                    if (sessionId == holdSessionId) holdActive = false
+                }
+                hideTouchFeedbackDot()
+            }
+            return
+        }
         // NOTE: Do NOT add a new WindowManager overlay while dispatching a continuable stroke;
         // Android immediately cancels active dispatchGesture strokes when a new window appears!
         // A zero-length continuable stroke (moveTo only) is cancelled ~10 ms after ACTION_DOWN on
         // Android 16 / HyperOS without delivering ACTION_UP, leaving Doubao's "松手结束" stuck. Wobbling
         // 1 px between two points keeps the stroke alive and lets stopHoldPoint end it with a real UP.
         val initialStroke = GestureDescription.StrokeDescription(holdWobblePath(x, y, toRight = true), 0L, HOLD_SEGMENT_MS, true)
-        dispatchContinuableHold(sessionId, x, y, initialStroke, atRight = true)
+        dispatchContinuableHold(sessionId, x, y, initialStroke, atRight = true, displayId = displayId)
     }
 
     fun stopHoldPoint() {
@@ -2755,17 +3408,19 @@ class RemoteAccessibilityService : AccessibilityService() {
         }
     }
 
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.O)
     private fun dispatchContinuableHold(
         sessionId: Long,
         x: Float,
         y: Float,
         stroke: GestureDescription.StrokeDescription,
         atRight: Boolean,
+        displayId: Int = Display.DEFAULT_DISPLAY,
     ) {
-        val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        val ok = dispatchGesture(
-            gesture,
-            object : GestureResultCallback() {
+        val ok = dispatchGestureOnDisplay(
+            GestureDescription.Builder().addStroke(stroke),
+            displayId = displayId,
+            callback = object : GestureResultCallback() {
                 override fun onCompleted(gestureDescription: GestureDescription?) {
                     if (!stroke.willContinue()) return
                     val shouldContinue: Boolean
@@ -2779,11 +3434,11 @@ class RemoteAccessibilityService : AccessibilityService() {
                     val nextPath = holdWobblePath(x, y, toRight = !atRight)
                     if (shouldContinue) {
                         val nextStroke = stroke.continueStroke(nextPath, 0L, HOLD_SEGMENT_MS, true)
-                        dispatchContinuableHold(sessionId, x, y, nextStroke, !atRight)
+                        dispatchContinuableHold(sessionId, x, y, nextStroke, !atRight, displayId)
                     } else if (sessionId == holdSessionId) {
                         hideTouchFeedbackDot()
                         val endStroke = stroke.continueStroke(nextPath, 0L, 40L, false)
-                        dispatchContinuableHold(sessionId, x, y, endStroke, !atRight)
+                        dispatchContinuableHold(sessionId, x, y, endStroke, !atRight, displayId)
                     }
                 }
 
@@ -2797,7 +3452,6 @@ class RemoteAccessibilityService : AccessibilityService() {
                     hideTouchFeedbackDot()
                 }
             },
-            null,
         )
         if (!ok) {
             Log.w("10RemoteHub", "dispatchGesture returned false for holdPoint at ($x,$y)")
@@ -2811,17 +3465,17 @@ class RemoteAccessibilityService : AccessibilityService() {
     }
 
     fun performDoubleTapCenter() {
-        val dm = resources.displayMetrics
-        val x = dm.widthPixels * 0.5f
-        val y = dm.heightPixels * 0.5f
+        val displayId = resolveActiveDisplayId()
+        val (w, h) = getFullScreenSize(displayId)
+        val x = w * 0.5f
+        val y = h * 0.5f
         val p1 = Path().apply { moveTo(x, y) }
         val p2 = Path().apply { moveTo(x, y) }
         val s1 = GestureDescription.StrokeDescription(p1, 0, 40)
         val s2 = GestureDescription.StrokeDescription(p2, 90, 40)
-        dispatchGesture(
-            GestureDescription.Builder().addStroke(s1).addStroke(s2).build(),
-            null,
-            null,
+        dispatchGestureOnDisplay(
+            GestureDescription.Builder().addStroke(s1).addStroke(s2),
+            displayId = displayId,
         )
     }
 
@@ -2888,11 +3542,18 @@ class RemoteAccessibilityService : AccessibilityService() {
         return false
     }
 
-    private fun collectInteractiveWindowRoots(screenH: Int): List<AccessibilityNodeInfo> {
+    private fun collectInteractiveWindowRoots(
+        screenH: Int,
+        displayId: Int = resolveActiveDisplayId(),
+    ): List<AccessibilityNodeInfo> {
         val roots = ArrayList<AccessibilityNodeInfo>(4)
         val selfPkg = applicationContext.packageName
         runCatching {
-            val winList = windows
+            val winList = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                windowsOnAllDisplays.get(displayId)?.takeIf { it.isNotEmpty() } ?: windows
+            } else {
+                windows
+            }
             if (!winList.isNullOrEmpty()) {
                 for (win in winList) {
                     if (win.type != AccessibilityWindowInfo.TYPE_APPLICATION &&
@@ -2928,9 +3589,9 @@ class RemoteAccessibilityService : AccessibilityService() {
      * `AccessibilityNodeInfo` protocol (zero app-specific rules) and returns de-duplicated
      * on-screen interactive boxes sorted top-to-bottom, left-to-right.
      */
-    fun collectLiveInteractiveBoxes(): List<UiBoxCandidate> {
-        val (screenW, screenH) = getFullScreenSize()
-        val roots = collectInteractiveWindowRoots(screenH)
+    fun collectLiveInteractiveBoxes(displayId: Int = resolveActiveDisplayId()): List<UiBoxCandidate> {
+        val (screenW, screenH) = getFullScreenSize(displayId)
+        val roots = collectInteractiveWindowRoots(screenH, displayId)
         if (roots.isEmpty()) return emptyList()
 
         val raw = ArrayList<UiBoxCandidate>(80)
@@ -3073,9 +3734,11 @@ class RemoteAccessibilityService : AccessibilityService() {
 
     private fun showBoxNavOverlayInternal() {
         hideBoxNavOverlayInternal()
-        val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return
-        val (screenW, screenH) = getFullScreenSize()
-        val boxes = collectLiveInteractiveBoxes()
+        val displayId = resolveActiveDisplayId()
+        val wm = windowManagerForDisplay(displayId) ?: return
+        boxNavDisplayId = displayId
+        val (screenW, screenH) = getFullScreenSize(displayId)
+        val boxes = collectLiveInteractiveBoxes(displayId)
         val initial = AndroidUiElementEngine.pickInitialFocusBox(boxes, screenW, screenH)
         synchronized(boxNavLock) {
             boxNavCurrentBox = initial
@@ -3172,6 +3835,7 @@ class RemoteAccessibilityService : AccessibilityService() {
         runCatching {
             wm.addView(frameView, fullParams)
             wm.addView(hintPill, hintParams)
+            boxNavWindowManager = wm
             boxNavOverlayView = frameView
             boxNavHintView = hintPill
         }
@@ -3185,17 +3849,23 @@ class RemoteAccessibilityService : AccessibilityService() {
     }
 
     private fun hideBoxNavOverlayInternal() {
-        val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+        val wm = boxNavWindowManager ?: getSystemService(Context.WINDOW_SERVICE) as? WindowManager
         boxNavOverlayView?.let { v -> runCatching { wm?.removeViewImmediate(v) } }
         boxNavHintView?.let { v -> runCatching { wm?.removeViewImmediate(v) } }
         boxNavOverlayView = null
         boxNavHintView = null
+        boxNavWindowManager = null
     }
 
     private fun refreshBoxNavFocusInternal(keepCurrentRegion: Boolean) {
         if (!boxNavModeActive) return
-        val (screenW, screenH) = getFullScreenSize()
-        val live = collectLiveInteractiveBoxes()
+        val targetDisplayId = resolveActiveDisplayId()
+        if (targetDisplayId != boxNavDisplayId) {
+            showBoxNavOverlayInternal()
+            return
+        }
+        val (screenW, screenH) = getFullScreenSize(boxNavDisplayId)
+        val live = collectLiveInteractiveBoxes(boxNavDisplayId)
         val prev = synchronized(boxNavLock) { boxNavCurrentBox }
         if (keepCurrentRegion && live.isEmpty() && prev != null) {
             // Never wipe out active user focus on a transient empty accessibility snapshot during video/danmaku frames!
@@ -3257,16 +3927,17 @@ class RemoteAccessibilityService : AccessibilityService() {
             KeyEvent.KEYCODE_NUMPAD_ENTER -> {
                 if (event.repeatCount == 0) {
                     mainHandler.post {
-                        val (screenW, screenH) = getFullScreenSize()
-                        val live = collectLiveInteractiveBoxes()
+                        val displayId = resolveActiveDisplayId()
+                        val (screenW, screenH) = getFullScreenSize(displayId)
+                        val live = collectLiveInteractiveBoxes(displayId)
                         val cur = synchronized(boxNavLock) { boxNavCurrentBox }
                             ?: AndroidUiElementEngine.pickInitialFocusBox(live, screenW, screenH)
                         if (cur != null) {
                             synchronized(boxNavLock) { boxNavCurrentBox = cur }
                             boxNavClickPulseUntilMs = SystemClock.uptimeMillis() + 220L
                             boxNavOverlayView?.invalidate()
-                            Log.d("10RemoteHub", "boxNav click '${cur.displayTitle()}' at (${cur.centerX}, ${cur.centerY})")
-                            performTapAtPixels(cur.centerX, cur.centerY)
+                            Log.d("10RemoteHub", "boxNav click '${cur.displayTitle()}' at (${cur.centerX}, ${cur.centerY}) display=$displayId")
+                            performTapAtPixels(cur.centerX, cur.centerY, displayId)
                             mainHandler.postDelayed({
                                 if (boxNavModeActive) refreshBoxNavFocusInternal(keepCurrentRegion = false)
                             }, 360L)
@@ -3298,8 +3969,13 @@ class RemoteAccessibilityService : AccessibilityService() {
 
     private fun stepBoxNavInDirectionInternal(dir: NavDirection) {
         if (!boxNavModeActive) return
-        val (screenW, screenH) = getFullScreenSize()
-        val live = collectLiveInteractiveBoxes()
+        val displayId = resolveActiveDisplayId()
+        if (displayId != boxNavDisplayId) {
+            showBoxNavOverlayInternal()
+            return
+        }
+        val (screenW, screenH) = getFullScreenSize(displayId)
+        val live = collectLiveInteractiveBoxes(displayId)
         if (live.isEmpty()) {
             boxNavHintView?.text = formatBoxNavHintText(null, 0)
             boxNavOverlayView?.invalidate()
@@ -3344,10 +4020,10 @@ class RemoteAccessibilityService : AccessibilityService() {
                 lineTo(screenW * 0.5f, endY)
             }
             val stroke = GestureDescription.StrokeDescription(path, 0, 190)
-            dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+            dispatchGestureOnDisplay(GestureDescription.Builder().addStroke(stroke), displayId = displayId)
             mainHandler.postDelayed({
                 if (!boxNavModeActive) return@postDelayed
-                val afterBoxes = collectLiveInteractiveBoxes()
+                val afterBoxes = collectLiveInteractiveBoxes(displayId)
                 val afterScrollable = afterBoxes.filter { it.insideScrollable }
                 val sameUnmoved = afterScrollable.any {
                     it.displayTitle() == prevTitle && kotlin.math.abs(it.top - prevTop) < dpToPx(18f)
@@ -3384,12 +4060,13 @@ class RemoteAccessibilityService : AccessibilityService() {
         selector: UiElementSelector,
         screenW: Int,
         screenH: Int,
+        displayId: Int = resolveActiveDisplayId(),
     ): List<UiBoxCandidate> {
         val hasViewId = selector.viewId.contains(":id/")
         val hasSem = selector.semanticLabel.isNotBlank()
         if (!hasViewId && !hasSem) return emptyList()
 
-        val roots = collectInteractiveWindowRoots(screenH)
+        val roots = collectInteractiveWindowRoots(screenH, displayId)
         if (roots.isEmpty()) return emptyList()
 
         val hitNodes = ArrayList<AccessibilityNodeInfo>(16)
@@ -3456,8 +4133,9 @@ class RemoteAccessibilityService : AccessibilityService() {
     fun performClickUiElement(selectorJson: String): Boolean {
         val t0 = SystemClock.uptimeMillis()
         val selector = UiElementSelector.fromJsonOrNull(selectorJson) ?: return false
-        val (screenW, screenH) = getFullScreenSize()
-        val fastCandidates = collectFastIndexedCandidates(selector, screenW, screenH)
+        val displayId = resolveActiveDisplayId()
+        val (screenW, screenH) = getFullScreenSize(displayId)
+        val fastCandidates = collectFastIndexedCandidates(selector, screenW, screenH, displayId)
         val matched = AndroidUiElementEngine.findBestMatchingUiElement(
             selector = selector,
             candidates = fastCandidates,
@@ -3465,7 +4143,7 @@ class RemoteAccessibilityService : AccessibilityService() {
             screenH = screenH,
         ) ?: AndroidUiElementEngine.findBestMatchingUiElement(
             selector = selector,
-            candidates = collectLiveInteractiveBoxes(),
+            candidates = collectLiveInteractiveBoxes(displayId),
             screenW = screenW,
             screenH = screenH,
         )
@@ -3473,22 +4151,22 @@ class RemoteAccessibilityService : AccessibilityService() {
         return if (matched != null) {
             Log.d(
                 "10RemoteHub",
-                "performClickUiElement(${elapsedMs}ms) matched '${matched.displayTitle()}' viewId=${matched.viewId} at (${matched.centerX}, ${matched.centerY}) vs anchor (${selector.anchorNx * screenW}, ${selector.anchorNy * screenH})",
+                "performClickUiElement(${elapsedMs}ms) matched '${matched.displayTitle()}' viewId=${matched.viewId} at (${matched.centerX}, ${matched.centerY}) display=$displayId vs anchor (${selector.anchorNx * screenW}, ${selector.anchorNy * screenH})",
             )
-            showTransientTargetFlash(matched)
-            performTapAtPixels(matched.centerX, matched.centerY)
+            showTransientTargetFlash(matched, displayId)
+            performTapAtPixels(matched.centerX, matched.centerY, displayId)
             true
         } else {
-            Log.w("10RemoteHub", "performClickUiElement(${elapsedMs}ms) fallback to anchor (${selector.anchorNx}, ${selector.anchorNy})")
+            Log.w("10RemoteHub", "performClickUiElement(${elapsedMs}ms) fallback to anchor (${selector.anchorNx}, ${selector.anchorNy}) display=$displayId")
             performTapNormalized(selector.anchorNx, selector.anchorNy)
             false
         }
     }
 
-    private fun showTransientTargetFlash(box: UiBoxCandidate) {
+    private fun showTransientTargetFlash(box: UiBoxCandidate, displayId: Int = resolveActiveDisplayId()) {
         mainHandler.post {
             hideTargetFlashOverlayInternal()
-            val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return@post
+            val wm = windowManagerForDisplay(displayId) ?: return@post
             val v = object : View(this) {
                 private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     color = Color.rgb(16, 185, 129)
@@ -3528,6 +4206,7 @@ class RemoteAccessibilityService : AccessibilityService() {
             ).enableFullScreenCutoutLayout()
             runCatching {
                 wm.addView(v, params)
+                targetFlashWindowManager = wm
                 targetFlashOverlayView = v
             }
             mainHandler.postDelayed({ hideTargetFlashOverlayInternal() }, 210L)
@@ -3535,9 +4214,10 @@ class RemoteAccessibilityService : AccessibilityService() {
     }
 
     private fun hideTargetFlashOverlayInternal() {
-        val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+        val wm = targetFlashWindowManager ?: getSystemService(Context.WINDOW_SERVICE) as? WindowManager
         targetFlashOverlayView?.let { v -> runCatching { wm?.removeViewImmediate(v) } }
         targetFlashOverlayView = null
+        targetFlashWindowManager = null
     }
 
     /**
@@ -3554,11 +4234,12 @@ class RemoteAccessibilityService : AccessibilityService() {
         mainHandler.post {
             hidePointPickerOverlayInternal()
             hideUiElementPickerOverlayInternal()
-            val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: run {
+            val displayId = resolveActiveDisplayId()
+            val wm = windowManagerForDisplay(displayId) ?: run {
                 onCancel()
                 return@post
             }
-            val (screenW, screenH) = getFullScreenSize()
+            val (screenW, screenH) = getFullScreenSize(displayId)
             var isCapturing = !startInBrowseMode
             var detectedBoxes: List<UiBoxCandidate> = emptyList()
             var selectedBox: UiBoxCandidate? = null
@@ -3735,7 +4416,7 @@ class RemoteAccessibilityService : AccessibilityService() {
                         uiElementPickerCanvasView = null
                     }
                     // Scan live boxes BEFORE attaching the full-screen touch canvas so underlying windows are read cleanly!
-                    detectedBoxes = collectLiveInteractiveBoxes()
+                    detectedBoxes = collectLiveInteractiveBoxes(displayId)
                     selectedBox = null
                     tipTv.text = if (detectedBoxes.isEmpty()) "未检出控件框" else "② 点选蓝框(${detectedBoxes.size})"
                     toggleModeBtn.text = "继续翻页"
@@ -3810,6 +4491,7 @@ class RemoteAccessibilityService : AccessibilityService() {
 
             runCatching {
                 wm.addView(bar, barParams)
+                uiElementPickerWindowManager = wm
                 uiElementPickerBarView = bar
                 syncPickerUi()
             }.onFailure {
@@ -3824,10 +4506,11 @@ class RemoteAccessibilityService : AccessibilityService() {
     }
 
     private fun hideUiElementPickerOverlayInternal() {
-        val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+        val wm = uiElementPickerWindowManager ?: getSystemService(Context.WINDOW_SERVICE) as? WindowManager
         uiElementPickerCanvasView?.let { v -> runCatching { wm?.removeViewImmediate(v) } }
         uiElementPickerBarView?.let { v -> runCatching { wm?.removeViewImmediate(v) } }
         uiElementPickerCanvasView = null
         uiElementPickerBarView = null
+        uiElementPickerWindowManager = null
     }
 }

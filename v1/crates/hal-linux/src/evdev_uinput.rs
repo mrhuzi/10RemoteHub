@@ -221,6 +221,9 @@ pub fn generate_udev_rules() -> &'static str {
         "SUBSYSTEM==\"usb\", ATTR{idVendor}==\"0416\", ATTR{idProduct}==\"0602\", MODE=\"0660\", TAG+=\"uaccess\"\n",
         "SUBSYSTEM==\"hidraw\", ATTRS{idVendor}==\"0416\", ATTRS{idProduct}==\"0602\", MODE=\"0660\", TAG+=\"uaccess\"\n",
         "SUBSYSTEM==\"input\", ATTRS{idVendor}==\"0416\", ATTRS{idProduct}==\"0602\", MODE=\"0660\", TAG+=\"uaccess\"\n",
+        "SUBSYSTEM==\"usb\", ATTR{idVendor}==\"0416\", ATTR{idProduct}==\"0601\", MODE=\"0660\", TAG+=\"uaccess\"\n",
+        "SUBSYSTEM==\"hidraw\", ATTRS{idVendor}==\"0416\", ATTRS{idProduct}==\"0601\", MODE=\"0660\", TAG+=\"uaccess\"\n",
+        "SUBSYSTEM==\"input\", ATTRS{idVendor}==\"0416\", ATTRS{idProduct}==\"0601\", MODE=\"0660\", TAG+=\"uaccess\"\n",
         "# External USB Bluetooth dongles for direct BLE remote connection\n",
         "SUBSYSTEM==\"usb\", ATTR{idVendor}==\"0bda\", ATTR{idProduct}==\"8771\", MODE=\"0660\", TAG+=\"uaccess\"\n",
         "SUBSYSTEM==\"usb\", ATTR{idVendor}==\"0bda\", ATTR{idProduct}==\"b761\", MODE=\"0660\", TAG+=\"uaccess\"\n",
@@ -325,8 +328,8 @@ pub fn enumerate_linux_hid_devices() -> Vec<DetectedDevice> {
                 },
                 transport,
                 vendor_id_source: None,
-                voice_protocol: ((d.vendor, d.product) == (0x0416, 0x0602))
-                    .then(|| "usb_0416".to_string()),
+                voice_protocol: remotehub_core::protocols::is_usb_0416_receiver(d.vendor, d.product)
+                    .then(|| "usb-0416-0602".to_string()),
                 exclusive_ready: d.readable,
                 needs_takeover: !d.readable,
                 instance_id: Some(d.event_path.to_string_lossy().into_owned()),
@@ -392,15 +395,20 @@ mod native_uinput {
         value: i32,
     }
 
+    pub(super) fn open_uinput_file() -> Result<File, std::io::Error> {
+        fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/uinput")
+            .or_else(|_| fs::OpenOptions::new().write(true).open("/dev/misc/uinput"))
+    }
+
     pub struct UinputDevice {
         file: File,
     }
 
     impl UinputDevice {
         pub fn open() -> Result<Self, String> {
-            let file = fs::OpenOptions::new()
-                .write(true)
-                .open("/dev/uinput")
+            let file = open_uinput_file()
                 .map_err(|e| format!("无法打开 /dev/uinput（请确认已安装 udev 规则或具备权限）：{e}"))?;
             let fd = file.as_raw_fd();
             unsafe {
@@ -452,7 +460,10 @@ mod native_uinput {
                     ));
                 }
             }
-            // Brief settle so udev / compositor notices the virtual input device.
+            // Brief settle so udev / compositor (or Android EventHub) notices the virtual keyboard.
+            #[cfg(target_os = "android")]
+            thread::sleep(Duration::from_millis(150));
+            #[cfg(not(target_os = "android"))]
             thread::sleep(Duration::from_millis(60));
             Ok(Self { file })
         }
@@ -542,7 +553,7 @@ impl UinputInjector {
     pub fn is_available() -> bool {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
-            fs::OpenOptions::new().write(true).open("/dev/uinput").is_ok()
+            native_uinput::open_uinput_file().is_ok()
         }
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         {
@@ -670,9 +681,10 @@ impl UinputInjector {
                 );
             }
             let dev = guard.as_mut().unwrap();
+            let hold_ms = if cfg!(target_os = "android") { 25 } else { 12 };
             dispatch_tap_edges(
                 &codes,
-                || thread::sleep(Duration::from_millis(12)),
+                || thread::sleep(Duration::from_millis(hold_ms)),
                 |code, is_down| dev.key_event(code, is_down),
             )
             .map_err(UinputError::PartialWrite)

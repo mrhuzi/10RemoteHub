@@ -12,22 +12,38 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use thiserror::Error;
 
+pub const RECEIVER_0416_0601: (u16, u16) = (0x0416, 0x0601);
 pub const RECEIVER_0416_0602: (u16, u16) = (0x0416, 0x0602);
+
+/// True for any supported 0416-series 2.4G vendor-voice USB receiver (`0416:0601` XFRB303 or `0416:0602`).
+pub fn is_usb_0416_receiver(vendor: u16, product: u16) -> bool {
+    matches!((vendor, product), RECEIVER_0416_0601 | RECEIVER_0416_0602)
+}
 pub const FIBER0D_PAIR: (u16, u16) = (0x0416, 0x0300);
 pub const FIBER0D_VERIFIED_FIRMWARE: &str = "FIBER0D_U_R01_592_34516";
 pub const FIBER0D_REPORT_MAP_SHA256: &str =
     "733334cbea2e5bd20b281552735c580b8e3aae1987001eb08c7be841581000a3";
-pub const FIBER0D_KNOWN_REPORT_MAP_SHA256S: [&str; 2] = [
+/// Issue #20 (`CMZDB30_B304_1601_R01_11588`): 224-byte Report Map whose `0xF8`/`0xF9`/`0xFB`/
+/// `0xFC` vendor reports are declared at 255 bytes (`95 FF 75 08`) while every over-the-air
+/// notification stays 20 bytes, with an independent frame counter in `third[14..16]`, zeros in
+/// `third[16..20]`, and `hid:7:62` (`0x3E`) reported for the voice key on the keyboard report.
+/// The hash is over these 224 bytes as they come off GATT `0x2A4B` — not over their hex text,
+/// which hashes to `034a5f90…` and never matches.
+pub const FIBER0D_WIDE_REPORT_MAP_SHA256: &str =
+    "11ca1f4c183a4fad56405e8226511b271027c9e8ec161bba2f3d1caf8e0fc797";
+pub const FIBER0D_KNOWN_REPORT_MAP_SHA256S: [&str; 3] = [
     FIBER0D_REPORT_MAP_SHA256,
     // Issue #18 (`XFRSD806_B304_1301_R01_11477`): identical to the verified map except
     // Consumer Control Report ID 3 Usage/Logical Maximum is 0x029C instead of 0x03FF.
     "e368292bcebb0f13ee1bbc39087aac3654658e7829390a7fc535d455cdb2acff",
+    FIBER0D_WIDE_REPORT_MAP_SHA256,
 ];
 pub const FIBER0D_VOICE_COMMAND_REPORT: u8 = 0xFB;
 pub const FIBER0D_VOICE_KEY_REPORT: u8 = 0xF8;
 pub const FIBER0D_VOICE_STATUS_REPORT: u8 = 0xF9;
 pub const FIBER0D_VOICE_FRAME_REPORT: u8 = 0xFC;
 pub const FIBER0D_VOICE_KEY_USAGE: &str = "hid:7:234";
+pub const FIBER0D_ALT_VOICE_KEY_USAGE: &str = "hid:7:62";
 pub const FIBER0D_VOICE_TAIL_MS: u64 = 80;
 pub const BLE_FALLBACK_VENDOR: u16 = 0xF1BE;
 
@@ -94,11 +110,13 @@ pub fn usb_0416_voice_pipes(endpoints: &[(u8, UsbPipeKind)]) -> Usb0416VoicePipe
     }
 }
 pub const USB_0416_RELEASE_GAP_MS: u64 = 450;
+pub const USB_0416_0601_RELEASE_GAP_MS: u64 = 3_000;
 pub const USB_0416_MAX_SESSION_MS: u64 = 60_000;
 pub const USB_0416_HANDSHAKE_TIMEOUT_MS: u64 = 8_000;
 pub const USB_0416_NO_AUDIO_TIMEOUT_MS: u64 = 2_000;
 pub const USB_0416_KEEPALIVE_INTERVAL_MS: u64 = 1_000;
 pub const USB_0416_IDLE_SYNC_INTERVAL_MS: u64 = 10_000;
+pub const USB_0416_0601_HEARTBEAT_INTERVAL_MS: u64 = 5_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -126,7 +144,7 @@ impl VoiceProtocolId {
 
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim() {
-            "usb-0416-0602" => Some(Self::Usb04160602),
+            "usb-0416-0602" | "usb-0416-0601" => Some(Self::Usb04160602),
             "fiber0d" => Some(Self::Fiber0d),
             "atv_voice" => Some(Self::AtvVoice),
             "hid_msbc" => Some(Self::HidMsbc),
@@ -257,6 +275,28 @@ fn is_fiber0d_software_revision(firmware: &str) -> bool {
     fw.len() >= 8 && !fw.eq_ignore_ascii_case("BLE5.0") && fw.contains('_')
 }
 
+/// The Issue #20 batch declares its four vendor reports at 255 bytes while every notification on
+/// the air is 20 bytes, so `has_fiber0d_report_structure` (which insists on a 20-byte `0xF8` and
+/// `0xFC`) rejects every map of this family. Accept them on the layout they do share: report ids,
+/// a Consumer Control collection, and all four vendor reports wider than one 20-byte packet.
+/// Preferring structure over a hash keeps sibling firmware variants working without a new constant.
+pub fn has_fiber0d_wide_report_structure(report_map: &[u8]) -> bool {
+    let Ok(hid) = HidReports::parse(report_map) else {
+        return false;
+    };
+    const WIDE_REPORTS: [u8; 4] = [
+        FIBER0D_VOICE_KEY_REPORT,
+        FIBER0D_VOICE_STATUS_REPORT,
+        FIBER0D_VOICE_COMMAND_REPORT,
+        FIBER0D_VOICE_FRAME_REPORT,
+    ];
+    hid.has_ids
+        && hid.collections.contains(&(12, 1))
+        && WIDE_REPORTS
+            .iter()
+            .all(|id| hid.input_report_bits(*id).is_some_and(|bits| bits > 20 * 8))
+}
+
 /// Match verified and structurally compatible `0416:0300` FIBER0D firmware variants:
 /// requires a real Software Revision String (0x2A28, not generic `"BLE5.0"`) plus either
 /// a known verified Report Map hash or the exact FIBER0D vendor voice report layout
@@ -268,6 +308,7 @@ pub fn is_verified_fiber0d(firmware: &str, report_map: &[u8]) -> bool {
     let hash = sha256_hex(report_map);
     FIBER0D_KNOWN_REPORT_MAP_SHA256S.contains(&hash.as_str())
         || has_fiber0d_report_structure(report_map)
+        || has_fiber0d_wide_report_structure(report_map)
 }
 
 /// Pad a USB `0416:0602` vendor command prefix to a 64-byte interrupt OUT frame.
@@ -291,8 +332,31 @@ pub enum Usb0416Phase {
     Stopping,
 }
 
-/// Deterministic state machine for the USB `0416:0602` vendor voice interface (MI_03).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Usb0416Variant {
+    /// `0416:0602` (`XFDAG01_B` / `XFDA400_B`): 2-step handshake (`01 08` -> `01 01`),
+    /// 10 s idle sync (`01 08 01 00`), 1 s keepalive (`01 0A 54 45`), `data[46..50]` sequence counter.
+    #[default]
+    Pid0602,
+    /// `0416:0601` (`XFRB303` / `XFDA200_A`): direct 1-step start (`01 82 01` + `01 01 01`),
+    /// 5 s heartbeat (`01 07 05 00`), `01 82 03 [6]=0` release -> `01 82 01` + `01 01 00`,
+    /// explicit `01 81 00 FF` voice end marker, no `data[46..50]` sequence-gap abort.
+    Pid0601,
+}
+
+impl Usb0416Variant {
+    pub fn from_product(product: u16) -> Self {
+        if product == RECEIVER_0416_0601.1 {
+            Self::Pid0601
+        } else {
+            Self::Pid0602
+        }
+    }
+}
+
+/// Deterministic state machine for USB `0416:0601` / `0416:0602` vendor voice interface (MI_03).
 pub struct Usb0416VoiceSession {
+    variant: Usb0416Variant,
     phase: Usb0416Phase,
     decoder: G7221Decoder,
     deadline_ms: u64,
@@ -302,10 +366,11 @@ pub struct Usb0416VoiceSession {
     stop_sent_ms: u64,
     stop_deadline_ms: u64,
     alternate_stop_sent: bool,
+    implicit_stream: bool,
     last_seq: Option<u32>,
     pub gaps: u32,
     pub audio_frames: u32,
-    last_idle_sync_ms: u64,
+    next_idle_sync_ms: u64,
 }
 
 impl Default for Usb0416VoiceSession {
@@ -316,7 +381,16 @@ impl Default for Usb0416VoiceSession {
 
 impl Usb0416VoiceSession {
     pub fn new() -> Self {
+        Self::new_with_variant(Usb0416Variant::Pid0602)
+    }
+
+    pub fn new_for_product(product: u16) -> Self {
+        Self::new_with_variant(Usb0416Variant::from_product(product))
+    }
+
+    pub fn new_with_variant(variant: Usb0416Variant) -> Self {
         Self {
+            variant,
             phase: Usb0416Phase::Idle,
             decoder: G7221Decoder::new(),
             deadline_ms: 0,
@@ -326,11 +400,16 @@ impl Usb0416VoiceSession {
             stop_sent_ms: 0,
             stop_deadline_ms: 0,
             alternate_stop_sent: false,
+            implicit_stream: false,
             last_seq: None,
             gaps: 0,
             audio_frames: 0,
-            last_idle_sync_ms: 0,
+            next_idle_sync_ms: 0,
         }
+    }
+
+    pub fn variant(&self) -> Usb0416Variant {
+        self.variant
     }
 
     pub fn phase(&self) -> Usb0416Phase {
@@ -341,9 +420,48 @@ impl Usb0416VoiceSession {
         self.phase == Usb0416Phase::Streaming
     }
 
-    /// Initial handshake frame sent immediately after claiming interface 3.
+    /// True when the active stream opened implicitly on incoming audio without `01 08`/`01 01`
+    /// handshake ACKs (receiver batch `XFDA400_B`).
+    pub fn is_implicit_stream(&self) -> bool {
+        self.implicit_stream
+    }
+
+    /// Stop sending keepalives for the remainder of an implicit-stream take (`XFDA400_B`)
+    /// after an OUT keepalive times out, matching macOS `Capture.c`.
+    pub fn note_keepalive_failed(&mut self) {
+        if self.implicit_stream && self.phase == Usb0416Phase::Streaming {
+            self.keepalive_ms = self.deadline_ms.saturating_add(1);
+        }
+    }
+
+    /// Schedule the next periodic idle sync after `interval_ms` (exponential backoff on failure).
+    pub fn note_idle_sync_backoff(&mut self, now_ms: u64, interval_ms: u64) {
+        self.next_idle_sync_ms = now_ms.saturating_add(interval_ms);
+    }
+
+    /// Initial handshake frame sent immediately after claiming interface 3 (`0416:0602` default).
     pub fn ready_handshake_frame() -> Vec<u8> {
         pad_usb_0416_frame(&[0x01, 0x08, 0x01, 0x00])
+    }
+
+    /// Periodic 5 s heartbeat frame for `0416:0601` (`XFRB303` / `XFDA200_A`).
+    pub fn heartbeat_0601_frame() -> Vec<u8> {
+        pad_usb_0416_frame(&[0x01, 0x07, 0x05, 0x00])
+    }
+
+    /// Variant-aware initial frame sent immediately after claiming interface 3.
+    pub fn ready_handshake_frame_for(variant: Usb0416Variant) -> Vec<u8> {
+        match variant {
+            Usb0416Variant::Pid0601 => Self::heartbeat_0601_frame(),
+            Usb0416Variant::Pid0602 => Self::ready_handshake_frame(),
+        }
+    }
+
+    pub fn idle_sync_interval_ms(&self) -> u64 {
+        match self.variant {
+            Usb0416Variant::Pid0601 => USB_0416_0601_HEARTBEAT_INTERVAL_MS,
+            Usb0416Variant::Pid0602 => USB_0416_IDLE_SYNC_INTERVAL_MS,
+        }
     }
 
     /// Host confirmation of a remote announcing itself (`01 86 01 …`); report id 5.
@@ -356,12 +474,25 @@ impl Usb0416VoiceSession {
         pad_usb_0416_frame(&[0x01, 0x01, 0x00, 0x00])
     }
 
-    fn open_stream(&mut self, now_ms: u64) {
+    fn is_audio_filler(data: &[u8]) -> bool {
+        data.len() >= 50 && data[46..50] == [0xFF, 0xFF, 0xFF, 0xFF]
+    }
+
+    /// Explicit `0416:0601` voice-end marker: `01 81 <flag with low nibble 0> FF ...`.
+    fn is_0601_audio_end(data: &[u8]) -> bool {
+        data.len() >= 4 && data[0] == 0x01 && data[1] == 0x81 && (data[2] & 0x0F) == 0 && data[3] == 0xFF
+    }
+
+    fn open_stream(&mut self, now_ms: u64, implicit: bool) {
         self.phase = Usb0416Phase::Streaming;
         self.session_start_ms = now_ms;
         self.last_audio_ms = None;
-        self.keepalive_ms = now_ms;
+        self.keepalive_ms = match self.variant {
+            Usb0416Variant::Pid0601 => now_ms.saturating_add(USB_0416_0601_HEARTBEAT_INTERVAL_MS),
+            Usb0416Variant::Pid0602 => now_ms,
+        };
         self.deadline_ms = now_ms.saturating_add(USB_0416_MAX_SESSION_MS);
+        self.implicit_stream = implicit;
         self.last_seq = None;
         self.gaps = 0;
         self.audio_frames = 0;
@@ -372,9 +503,19 @@ impl Usb0416VoiceSession {
     pub fn request_start(&mut self, now_ms: u64) -> ReportEvents {
         let mut ev = ReportEvents::default();
         if self.phase == Usb0416Phase::Idle {
-            ev.commands.push(pad_usb_0416_frame(&[0x01, 0x82, 0x01, 0x00]));
-            ev.commands.push(pad_usb_0416_frame(&[0x01, 0x08, 0x01, 0x00]));
-            self.phase = Usb0416Phase::HandshakeStep1;
+            match self.variant {
+                Usb0416Variant::Pid0601 => {
+                    ev.commands.push(pad_usb_0416_frame(&[0x01, 0x82, 0x01, 0x00]));
+                    ev.commands.push(pad_usb_0416_frame(&[0x01, 0x01, 0x01, 0x00]));
+                    self.phase = Usb0416Phase::HandshakeStep2;
+                }
+                Usb0416Variant::Pid0602 => {
+                    ev.commands.push(pad_usb_0416_frame(&[0x01, 0x82, 0x01, 0x00]));
+                    ev.commands.push(pad_usb_0416_frame(&[0x01, 0x08, 0x01, 0x00]));
+                    self.phase = Usb0416Phase::HandshakeStep1;
+                }
+            }
+            self.implicit_stream = false;
             self.deadline_ms = now_ms.saturating_add(USB_0416_HANDSHAKE_TIMEOUT_MS);
         }
         ev
@@ -387,6 +528,7 @@ impl Usb0416VoiceSession {
             ev.commands.push(Self::stop_frame());
             let was_streaming = self.phase == Usb0416Phase::Streaming;
             self.phase = Usb0416Phase::Stopping;
+            self.implicit_stream = false;
             self.alternate_stop_sent = false;
             self.stop_sent_ms = now_ms;
             self.stop_deadline_ms = now_ms.saturating_add(400);
@@ -406,19 +548,36 @@ impl Usb0416VoiceSession {
 
         // Audio frame (`01 81 ...`, 64 bytes)
         if data[0] == 0x01 && data[1] == 0x81 {
+            // `0416:0601` (XFRB303) explicit voice-end frame: `01 81 00 FF ...`
+            if self.variant == Usb0416Variant::Pid0601 && Self::is_0601_audio_end(data) {
+                let was_streaming = self.phase == Usb0416Phase::Streaming;
+                self.phase = Usb0416Phase::Idle;
+                self.implicit_stream = false;
+                self.next_idle_sync_ms = now_ms.saturating_add(self.idle_sync_interval_ms());
+                if was_streaming {
+                    ev.voice = Some(false);
+                }
+                return ev;
+            }
+            let filler = self.variant == Usb0416Variant::Pid0602 && Self::is_audio_filler(data);
             // Receiver batch XFDA400_B never acknowledges the handshake (`01 08 01 00`,
             // `01 01 01 00`): it starts sending audio ~40 ms after the host's request, so audio
             // arriving mid-handshake opens the stream.
-            if data.len() == 64
+            let min_audio_len = if self.variant == Usb0416Variant::Pid0601 { 46 } else { 64 };
+            if data.len() >= min_audio_len
                 && matches!(self.phase, Usb0416Phase::HandshakeStep1 | Usb0416Phase::HandshakeStep2)
             {
                 if self.phase == Usb0416Phase::HandshakeStep1 {
                     ev.commands.push(pad_usb_0416_frame(&[0x01, 0x01, 0x01, 0x00]));
                 }
-                self.open_stream(now_ms);
+                self.open_stream(now_ms, self.variant == Usb0416Variant::Pid0602);
                 ev.voice = Some(true);
             }
-            self.last_audio_ms = Some(now_ms);
+            // Filler frames (0xFFFFFFFF) must not arm the 450 ms release-gap timer before real
+            // audio arrives (matches macOS `Capture.c`, which waits `NO_AUDIO_TIMEOUT` = 2 s).
+            if !filler {
+                self.last_audio_ms = Some(now_ms);
+            }
             if self.phase == Usb0416Phase::Stopping
                 && !self.alternate_stop_sent
                 && now_ms.saturating_sub(self.stop_sent_ms) > 200
@@ -427,39 +586,46 @@ impl Usb0416VoiceSession {
                 ev.commands.push(pad_usb_0416_frame(&[0x01, 0x01, 0x00, 0x00]));
             }
             if self.phase == Usb0416Phase::Streaming {
-                if data.len() != 64 {
+                if data.len() < min_audio_len {
                     ev.warnings.push("audio_packet_truncated".to_string());
                     ev.commands.push(Self::stop_frame());
                     self.phase = Usb0416Phase::Idle;
+                    self.implicit_stream = false;
+                    self.next_idle_sync_ms = now_ms.saturating_add(self.idle_sync_interval_ms());
                     ev.voice = Some(false);
                     return ev;
                 }
-                // Only the counter at byte 46 is checked: the second one sits at byte 50 on
-                // XFDAG01_B but at byte 51 on XFDA400_B. XFDA400_B also opens every press with a
-                // filler frame (counter 0xFFFFFFFF, payload all 0xFF) and then counts from 0,
-                // giving 0 twice in a row; a restart at 0 is not a gap.
-                let seq = u32::from_le_bytes([data[46], data[47], data[48], data[49]]);
-                if seq == u32::MAX {
+                if filler {
                     return ev;
                 }
-                let wrapped_u8 = seq == 0 && self.last_seq == Some(255);
-                let restarted = seq == 0 && self.last_seq.is_some() && !wrapped_u8;
-                if restarted && self.last_seq != Some(0) {
-                    self.decoder.reset();
-                }
-                if let Some(prev) = self.last_seq.filter(|_| !restarted && !wrapped_u8) {
-                    if seq != prev.wrapping_add(1) {
-                        self.gaps += 1;
-                        if self.gaps > 5 {
-                            ev.warnings.push("audio_seq_gap_burst".to_string());
-                            ev.commands.push(Self::stop_frame());
-                            self.phase = Usb0416Phase::Idle;
-                            ev.voice = Some(false);
-                            return ev;
+                if self.variant == Usb0416Variant::Pid0602 {
+                    // Only the counter at byte 46 is checked: the second one sits at byte 50 on
+                    // XFDAG01_B but at byte 51 on XFDA400_B. XFDA400_B also opens every press with a
+                    // filler frame (counter 0xFFFFFFFF, payload all 0xFF) and then counts from 0,
+                    // giving 0 twice in a row; a restart at 0 is not a gap.
+                    let seq = u32::from_le_bytes([data[46], data[47], data[48], data[49]]);
+                    let wrapped_u8 = seq == 0 && self.last_seq == Some(255);
+                    let restarted = seq == 0 && self.last_seq.is_some() && !wrapped_u8;
+                    if restarted && self.last_seq != Some(0) {
+                        self.decoder.reset();
+                    }
+                    if let Some(prev) = self.last_seq.filter(|_| !restarted && !wrapped_u8) {
+                        if seq != prev.wrapping_add(1) {
+                            self.gaps += 1;
+                            if self.gaps > 5 {
+                                ev.warnings.push("audio_seq_gap_burst".to_string());
+                                ev.commands.push(Self::stop_frame());
+                                self.phase = Usb0416Phase::Idle;
+                                self.implicit_stream = false;
+                                self.next_idle_sync_ms =
+                                    now_ms.saturating_add(self.idle_sync_interval_ms());
+                                ev.voice = Some(false);
+                                return ev;
+                            }
                         }
                     }
+                    self.last_seq = Some(seq);
                 }
-                self.last_seq = Some(seq);
                 if let Ok(pcm) = self.decoder.decode(&data[6..46]) {
                     self.audio_frames += 1;
                     ev.pcm_16k.extend_from_slice(&pcm);
@@ -472,21 +638,62 @@ impl Usb0416VoiceSession {
         // stays unconfirmed, sending no keys or voice, until the host answers `05 00 01 01`
         // (set-top box capture; macOS 2026-11-27). It is not the voice key.
         if data.len() >= 3 && data[0] == 0x01 && data[1] == 0x86 && data[2] != 0x00 {
-            ev.commands.push(Self::announce_ack_frame());
+            if self.variant == Usb0416Variant::Pid0602 {
+                ev.commands.push(Self::announce_ack_frame());
+            }
             return ev;
         }
 
-        // Receiver-announced voice key down (`01 82 03 ...`, byte 6 == 1 on press, 0 on release)
-        let voice_key_down = data.len() >= 3
-            && data[0] == 0x01
-            && data[1] == 0x82
-            && data[2] == 0x03
-            && !(data.len() >= 7 && data[6] == 0);
-        if voice_key_down && self.phase == Usb0416Phase::Idle {
-            ev.commands.push(pad_usb_0416_frame(&[0x01, 0x82, 0x01, 0x00]));
-            ev.commands.push(pad_usb_0416_frame(&[0x01, 0x08, 0x01, 0x00]));
-            self.phase = Usb0416Phase::HandshakeStep1;
-            self.deadline_ms = now_ms.saturating_add(USB_0416_HANDSHAKE_TIMEOUT_MS);
+        // Receiver-announced voice key event (`01 82 03 ...`, byte 6 == 1 on press, 0 on release)
+        let is_voice_key_pkt =
+            data.len() >= 3 && data[0] == 0x01 && data[1] == 0x82 && (data[2] & 0x0F) == 0x03;
+        if is_voice_key_pkt {
+            let is_release = data.len() >= 7 && data[6] == 0;
+            if is_release {
+                if self.variant == Usb0416Variant::Pid0601 {
+                    // Always acknowledge `01 82 03` so `0416:0601` stops retransmitting.
+                    ev.commands.push(pad_usb_0416_frame(&[0x01, 0x82, 0x01, 0x00]));
+                    if !matches!(self.phase, Usb0416Phase::Idle | Usb0416Phase::Stopping) {
+                        ev.commands.push(Self::stop_frame());
+                        self.implicit_stream = false;
+                        if self.phase == Usb0416Phase::Streaming {
+                            self.phase = Usb0416Phase::Stopping;
+                            self.alternate_stop_sent = false;
+                            self.stop_sent_ms = now_ms;
+                            self.stop_deadline_ms = now_ms.saturating_add(150);
+                            ev.voice = Some(false);
+                        } else {
+                            self.phase = Usb0416Phase::Idle;
+                            self.next_idle_sync_ms =
+                                now_ms.saturating_add(self.idle_sync_interval_ms());
+                        }
+                    }
+                }
+                return ev;
+            }
+            if self.phase == Usb0416Phase::Idle {
+                match self.variant {
+                    Usb0416Variant::Pid0601 => {
+                        ev.commands.push(pad_usb_0416_frame(&[0x01, 0x82, 0x01, 0x00]));
+                        ev.commands.push(pad_usb_0416_frame(&[0x01, 0x01, 0x01, 0x00]));
+                        self.phase = Usb0416Phase::HandshakeStep2;
+                    }
+                    Usb0416Variant::Pid0602 => {
+                        ev.commands.push(pad_usb_0416_frame(&[0x01, 0x82, 0x01, 0x00]));
+                        ev.commands.push(pad_usb_0416_frame(&[0x01, 0x08, 0x01, 0x00]));
+                        self.phase = Usb0416Phase::HandshakeStep1;
+                    }
+                }
+                self.implicit_stream = false;
+                self.deadline_ms = now_ms.saturating_add(USB_0416_HANDSHAKE_TIMEOUT_MS);
+                return ev;
+            }
+            if self.variant == Usb0416Variant::Pid0602 {
+                // XFDA400_B firmware re-enumerates (USB hard reset) ~0.87s after an unacknowledged
+                // `01 82 03 ... 01 00 78` packet (e.g. button bounce or rapid re-press while busy).
+                // ACK it immediately without disturbing the active voice session state.
+                ev.commands.push(pad_usb_0416_frame(&[0x01, 0x82, 0x01, 0x00]));
+            }
             return ev;
         }
 
@@ -498,6 +705,7 @@ impl Usb0416VoiceSession {
             && !matches!(self.phase, Usb0416Phase::Idle | Usb0416Phase::Stopping)
         {
             ev.commands.push(Self::stop_frame());
+            self.implicit_stream = false;
             if self.phase == Usb0416Phase::Streaming {
                 self.phase = Usb0416Phase::Stopping;
                 self.alternate_stop_sent = false;
@@ -506,6 +714,7 @@ impl Usb0416VoiceSession {
                 ev.voice = Some(false);
             } else {
                 self.phase = Usb0416Phase::Idle;
+                self.next_idle_sync_ms = now_ms.saturating_add(USB_0416_IDLE_SYNC_INTERVAL_MS);
             }
             return ev;
         }
@@ -525,7 +734,7 @@ impl Usb0416VoiceSession {
             && data[..4] == [0x01, 0x01, 0x01, 0x00]
             && self.phase == Usb0416Phase::HandshakeStep2
         {
-            self.open_stream(now_ms);
+            self.open_stream(now_ms, false);
             ev.voice = Some(true);
             return ev;
         }
@@ -538,12 +747,12 @@ impl Usb0416VoiceSession {
         let mut ev = ReportEvents::default();
 
         if self.phase == Usb0416Phase::Idle {
-            if self.last_idle_sync_ms == 0 {
-                self.last_idle_sync_ms = now_ms;
-            } else if now_ms.saturating_sub(self.last_idle_sync_ms) >= USB_0416_IDLE_SYNC_INTERVAL_MS
-            {
-                self.last_idle_sync_ms = now_ms;
-                ev.commands.push(Self::ready_handshake_frame());
+            let interval = self.idle_sync_interval_ms();
+            if self.next_idle_sync_ms == 0 {
+                self.next_idle_sync_ms = now_ms.saturating_add(interval);
+            } else if now_ms >= self.next_idle_sync_ms {
+                self.next_idle_sync_ms = now_ms.saturating_add(interval);
+                ev.commands.push(Self::ready_handshake_frame_for(self.variant));
             }
             return ev;
         }
@@ -551,24 +760,33 @@ impl Usb0416VoiceSession {
         if self.phase == Usb0416Phase::Stopping {
             if now_ms >= self.stop_deadline_ms {
                 self.phase = Usb0416Phase::Idle;
-                self.last_idle_sync_ms = now_ms;
+                self.implicit_stream = false;
+                self.next_idle_sync_ms = now_ms.saturating_add(self.idle_sync_interval_ms());
             }
             return ev;
         }
 
         if self.phase == Usb0416Phase::Streaming {
+            let release_gap_ms = match self.variant {
+                Usb0416Variant::Pid0601 => USB_0416_0601_RELEASE_GAP_MS,
+                Usb0416Variant::Pid0602 => USB_0416_RELEASE_GAP_MS,
+            };
             match self.last_audio_ms {
                 None if now_ms.saturating_sub(self.session_start_ms) > USB_0416_NO_AUDIO_TIMEOUT_MS => {
+                    ev.warnings.push("voice_no_audio_timeout".to_string());
                     ev.commands.push(Self::stop_frame());
                     self.phase = Usb0416Phase::Idle;
-                    self.last_idle_sync_ms = now_ms;
+                    self.implicit_stream = false;
+                    self.next_idle_sync_ms = now_ms.saturating_add(self.idle_sync_interval_ms());
                     ev.voice = Some(false);
                     return ev;
                 }
-                Some(last) if now_ms.saturating_sub(last) > USB_0416_RELEASE_GAP_MS => {
+                Some(last) if now_ms.saturating_sub(last) > release_gap_ms => {
+                    ev.warnings.push("voice_release_gap".to_string());
                     ev.commands.push(Self::stop_frame());
                     self.phase = Usb0416Phase::Idle;
-                    self.last_idle_sync_ms = now_ms;
+                    self.implicit_stream = false;
+                    self.next_idle_sync_ms = now_ms.saturating_add(self.idle_sync_interval_ms());
                     ev.voice = Some(false);
                     return ev;
                 }
@@ -576,8 +794,17 @@ impl Usb0416VoiceSession {
             }
 
             if now_ms >= self.keepalive_ms {
-                ev.commands.push(pad_usb_0416_frame(&[0x01, 0x0A, 0x54, 0x45]));
-                self.keepalive_ms = now_ms.saturating_add(USB_0416_KEEPALIVE_INTERVAL_MS);
+                match self.variant {
+                    Usb0416Variant::Pid0601 => {
+                        ev.commands.push(Self::heartbeat_0601_frame());
+                        self.keepalive_ms =
+                            now_ms.saturating_add(USB_0416_0601_HEARTBEAT_INTERVAL_MS);
+                    }
+                    Usb0416Variant::Pid0602 => {
+                        ev.commands.push(pad_usb_0416_frame(&[0x01, 0x0A, 0x54, 0x45]));
+                        self.keepalive_ms = now_ms.saturating_add(USB_0416_KEEPALIVE_INTERVAL_MS);
+                    }
+                }
             }
         }
 
@@ -589,9 +816,12 @@ impl Usb0416VoiceSession {
             let was_streaming = self.phase == Usb0416Phase::Streaming;
             ev.commands.push(Self::stop_frame());
             self.phase = Usb0416Phase::Idle;
-            self.last_idle_sync_ms = now_ms;
+            self.implicit_stream = false;
+            self.next_idle_sync_ms = now_ms.saturating_add(self.idle_sync_interval_ms());
             if handshake {
                 ev.warnings.push("voice_handshake_timeout".to_string());
+            } else if was_streaming {
+                ev.warnings.push("voice_session_timeout".to_string());
             }
             if was_streaming || handshake {
                 ev.voice = Some(false);
@@ -612,9 +842,17 @@ struct Fiber0dFragments {
     sequence: Option<u16>,
     previous: Option<u16>,
     errors: u32,
+    lenient_tail: bool,
 }
 
 impl Fiber0dFragments {
+    fn new(lenient_tail: bool) -> Self {
+        Self {
+            lenient_tail,
+            ..Self::default()
+        }
+    }
+
     fn feed(&mut self, packet: &[u8]) -> Option<[u8; 40]> {
         if packet.len() != 20 {
             self.parts.clear();
@@ -665,7 +903,7 @@ impl Fiber0dFragments {
         let third = self.parts[2];
         self.parts.clear();
 
-        if third[14..16] != first[0..2] || third[16..20] != second[16..20] {
+        if !self.lenient_tail && (third[14..16] != first[0..2] || third[16..20] != second[16..20]) {
             self.errors += 1;
             return None;
         }
@@ -692,13 +930,17 @@ pub struct Fiber0dSession {
     use_remote_mic: bool,
     decoder: Option<G7221Decoder>,
     fragments: Fiber0dFragments,
+    /// Preserved across per-take `fragments` resets: true for the Issue #20 wide-map batch
+    /// (`CMZDB30_B304_1601_R01_11588`) whose 3rd fragment tail carries an independent counter and
+    /// whose keyboard report sends `hid:7:62` for the voice key.
+    lenient_tail: bool,
     pub active: bool,
     pub ending: bool,
     pub toggle_mode: bool,
-    /// The voice key (`0xEA`) is down in the remote's keyboard report. The firmware caps one
-    /// stream at ~20.8 s: it reports the key released on its voice channel (`82 03 00`) and stops
-    /// sending audio ~0.7 s later while the key is still down here. A held take then reopens the
-    /// microphone and ends only when the key really comes up.
+    /// The voice key (`0xEA`, or `0x3E` on the Issue #20 batch) is down in the remote's keyboard
+    /// report. The firmware caps one stream at ~20.8 s: it reports the key released on its voice
+    /// channel (`82 03 00`) and stops sending audio ~0.7 s later while the key is still down here.
+    /// A held take then reopens the microphone and ends only when the key really comes up.
     voice_key_held: bool,
 }
 
@@ -712,16 +954,24 @@ impl Fiber0dSession {
             return Err(ProtocolError::UnverifiedFiber0d);
         }
         let hid = HidReports::parse(report_map)?;
+        let lenient_tail = sha256_hex(report_map) == FIBER0D_WIDE_REPORT_MAP_SHA256
+            || has_fiber0d_wide_report_structure(report_map);
         Ok(Self {
             hid,
             use_remote_mic,
             decoder: use_remote_mic.then(G7221Decoder::new),
-            fragments: Fiber0dFragments::default(),
+            fragments: Fiber0dFragments::new(lenient_tail),
+            lenient_tail,
             active: false,
             ending: false,
             toggle_mode: false,
             voice_key_held: false,
         })
+    }
+
+    fn is_voice_key_usage(&self, code: &str) -> bool {
+        code == FIBER0D_VOICE_KEY_USAGE
+            || (self.lenient_tail && code == FIBER0D_ALT_VOICE_KEY_USAGE)
     }
 
     pub fn set_toggle_mode(&mut self, toggle: bool) {
@@ -808,7 +1058,7 @@ impl Fiber0dSession {
                         // The firmware's stream cap, not a release: keep the take and ask for a
                         // new stream (off, then on); it ends when the keyboard report lets go of
                         // the voice key. The new stream starts its own fragment sequence.
-                        self.fragments = Fiber0dFragments::default();
+                        self.fragments = Fiber0dFragments::new(self.lenient_tail);
                         if let Some(decoder) = self.decoder.as_mut() {
                             decoder.reset();
                         }
@@ -829,7 +1079,7 @@ impl Fiber0dSession {
             }
             self.active = true;
             self.ending = false;
-            self.fragments = Fiber0dFragments::default();
+            self.fragments = Fiber0dFragments::new(self.lenient_tail);
             if let Some(decoder) = self.decoder.as_mut() {
                 decoder.reset();
             }
@@ -879,7 +1129,7 @@ impl Fiber0dSession {
         };
         let mut voice_key_up = false;
         for (code, down) in &decoded {
-            if code == FIBER0D_VOICE_KEY_USAGE {
+            if self.is_voice_key_usage(code) {
                 voice_key_up |= self.voice_key_held && !*down;
                 self.voice_key_held = *down;
             }
@@ -888,7 +1138,7 @@ impl Fiber0dSession {
             .into_iter()
             .filter(|(code, _)| {
                 (code.starts_with("hid:7:") || code.starts_with("hid:12:"))
-                    && (!self.use_remote_mic || code != FIBER0D_VOICE_KEY_USAGE)
+                    && (!self.use_remote_mic || !self.is_voice_key_usage(code))
             })
             .collect();
         // A held take kept past the firmware timeout ends when the key really comes up.
@@ -1626,6 +1876,7 @@ mod round1_voice_toggle_tests {
             toggle_mode: false,
             decoder: Some(G7221Decoder::new()),
             fragments: Default::default(),
+            lenient_tail: false,
             active: false,
             ending: false,
             voice_key_held: false,
@@ -1668,6 +1919,7 @@ mod round1_voice_toggle_tests {
             toggle_mode: true,
             decoder: Some(G7221Decoder::new()),
             fragments: Default::default(),
+            lenient_tail: false,
             active: false,
             ending: false,
             voice_key_held: false,
@@ -1731,6 +1983,7 @@ mod round1_voice_toggle_tests {
             toggle_mode: false,
             decoder: Some(G7221Decoder::new()),
             fragments: Default::default(),
+            lenient_tail: false,
             active: false,
             ending: false,
             voice_key_held: false,
@@ -1758,6 +2011,195 @@ mod round1_voice_toggle_tests {
         assert_eq!(sw.voice, Some(false));
         assert_eq!(sw.commands, vec![vec![0x00]]);
         assert!(!s.active && !s.ending);
+    }
+
+    /// The real map has to pass the same path the app uses at connect time — `is_verified_fiber0d`
+    /// → `select_ble_voice_protocol` → `Fiber0dSession::new` — not a hand-built session, otherwise
+    /// a wrong hash constant stays invisible while the device is still rejected in the field.
+    #[test]
+    fn fiber0d_issue20_real_map_is_accepted_end_to_end() {
+        let map = cmzdb30_wide_report_map();
+        let firmware = "CMZDB30_B304_1601_R01_11588";
+
+        // The constant must be the hash of the raw GATT bytes, so the known-hash path also hits.
+        assert_eq!(sha256_hex(&map), FIBER0D_WIDE_REPORT_MAP_SHA256);
+        // The 20-byte layout check alone cannot match this map, so the wide layout must carry it.
+        assert!(!has_fiber0d_report_structure(&map));
+        assert!(has_fiber0d_wide_report_structure(&map));
+        assert!(is_verified_fiber0d(firmware, &map));
+        assert_eq!(
+            select_ble_voice_protocol(&BleVoiceFingerprint {
+                firmware: firmware.to_string(),
+                report_map: map.to_vec(),
+                atv_voice_service: false,
+                notifying_non_input_reports: BTreeSet::new(),
+            }),
+            Some(VoiceProtocolId::Fiber0d)
+        );
+
+        // Derived from the map, not passed in: this is the regression the wire test cannot see.
+        let mut s = Fiber0dSession::new(firmware, &map, true).expect("wide map is accepted");
+        assert!(s.lenient_tail, "wide map must select the lenient tail check");
+
+        let mut key_pkt = [0u8; 20];
+        key_pkt[..3].copy_from_slice(&[0x82, 0x03, 0x01]);
+        let opened = s.feed(FIBER0D_VOICE_KEY_REPORT, &key_pkt);
+        assert_eq!(opened.voice, Some(true));
+
+        // Three real 0xFC notifications of frame seq 0x001A, captured from this firmware. The tail
+        // is the Issue #20 shape: `second[16..20]` is payload, `third[14..16]` is an independent
+        // counter (0x001B) and `third[16..20]` is zero.
+        let packets: [[u8; 20]; 3] = [
+            [
+                0x1A, 0x00, 0x00, 0x00, 0xA5, 0x59, 0xB2, 0x85, 0xD0, 0x4D, 0x3A, 0x1C, 0x18, 0xF0,
+                0x94, 0xBA, 0x2C, 0x3A, 0x07, 0xEF,
+            ],
+            [
+                0x1A, 0x00, 0x01, 0x00, 0x7E, 0x90, 0x68, 0xC5, 0x35, 0xF5, 0x7B, 0xF8, 0x15, 0x62,
+                0x2A, 0x04, 0x82, 0x99, 0x98, 0x18,
+            ],
+            [
+                0x1A, 0x00, 0x02, 0x00, 0xC0, 0x7D, 0x7E, 0x78, 0x01, 0xCC, 0xE9, 0xBB, 0x00, 0x00,
+                0x1B, 0x00, 0x00, 0x00, 0x00, 0x00,
+            ],
+        ];
+        let mut pcm = 0usize;
+        let mut drops = 0u32;
+        for packet in packets {
+            let events = s.feed(FIBER0D_VOICE_FRAME_REPORT, &packet);
+            pcm += events.pcm_16k.len();
+            drops += events.dropped_frames;
+        }
+        assert_eq!(pcm, 640, "one G.722.1 frame is 320 samples of 16-bit PCM");
+        assert_eq!(drops, 0);
+        assert_eq!(s.fragment_errors(), 0);
+    }
+
+    /// The Issue #20 Report Map exactly as read from GATT `0x2A4B` (224 bytes).
+    fn cmzdb30_wide_report_map() -> [u8; 224] {
+        [
+            0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x85, 0x01, 0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7,
+            0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x95, 0x01, 0x75, 0x08,
+            0x81, 0x01, 0x95, 0x05, 0x75, 0x01, 0x05, 0x08, 0x19, 0x01, 0x29, 0x05, 0x91, 0x02,
+            0x95, 0x01, 0x75, 0x03, 0x91, 0x01, 0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x25, 0xFF,
+            0x05, 0x07, 0x19, 0x00, 0x29, 0xFF, 0x81, 0x00, 0xC0, 0x05, 0x01, 0x09, 0x02, 0xA1,
+            0x01, 0x85, 0x02, 0x09, 0x01, 0xA1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15,
+            0x00, 0x25, 0x01, 0x95, 0x03, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x05, 0x81,
+            0x01, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75,
+            0x08, 0x95, 0x03, 0x81, 0x06, 0xC0, 0xC0, 0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0x85,
+            0x03, 0x19, 0x00, 0x2A, 0x9C, 0x02, 0x15, 0x00, 0x26, 0x9C, 0x02, 0x95, 0x01, 0x75,
+            0x10, 0x81, 0x00, 0xC0, 0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0x85, 0xFC, 0x95, 0xFF,
+            0x75, 0x08, 0x15, 0x00, 0x26, 0xFF, 0x00, 0x81, 0x00, 0xC0, 0x05, 0x0C, 0x09, 0x01,
+            0xA1, 0x01, 0x85, 0xFB, 0x95, 0xFF, 0x75, 0x08, 0x15, 0x00, 0x26, 0xFF, 0x00, 0x81,
+            0x00, 0xC0, 0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0x85, 0xF9, 0x95, 0xFF, 0x75, 0x08,
+            0x15, 0x00, 0x26, 0xFF, 0x00, 0x81, 0x00, 0xC0, 0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01,
+            0x85, 0xF8, 0x95, 0xFF, 0x75, 0x08, 0x15, 0x00, 0x26, 0xFF, 0x00, 0x81, 0x00, 0xC0,
+        ]
+    }
+
+    /// Issue #20 (`CMZDB30_B304_1601_R01_11588`): 3rd fragment carries an independent counter in
+    /// `third[14..16]` and zeros in `third[16..20]` instead of echoing `first[0..2]` / `second[16..20]`,
+    /// and the keyboard report sends `hid:7:62` (`0x3E`) for the voice key.
+    #[test]
+    fn fiber0d_issue20_lenient_tail_survives_reset_and_tracks_hid_7_62() {
+        assert!(FIBER0D_KNOWN_REPORT_MAP_SHA256S.contains(&FIBER0D_WIDE_REPORT_MAP_SHA256));
+        assert!(is_fiber0d_software_revision("CMZDB30_B304_1601_R01_11588"));
+
+        // Synthetic 3-fragment packet matching the Issue #20 wire tail layout:
+        // seq=5 (05 00), index=0/1/2, second[16..20] != 0, third[12..14]=03 00,
+        // third[14..16]=34 00 (independent counter != 05 00), third[16..20]=00 00 00 00.
+        let mut f0 = [0u8; 20];
+        f0[0..4].copy_from_slice(&[0x05, 0x00, 0x00, 0x00]);
+        for (i, b) in f0[4..20].iter_mut().enumerate() {
+            *b = 0x10 + i as u8;
+        }
+        let mut f1 = [0u8; 20];
+        f1[0..4].copy_from_slice(&[0x05, 0x00, 0x01, 0x00]);
+        for (i, b) in f1[4..20].iter_mut().enumerate() {
+            *b = 0x20 + i as u8;
+        }
+        let mut f2 = [0u8; 20];
+        f2[0..4].copy_from_slice(&[0x05, 0x00, 0x02, 0x00]);
+        for (i, b) in f2[4..12].iter_mut().enumerate() {
+            *b = 0x30 + i as u8;
+        }
+        f2[12..14].copy_from_slice(&[0x03, 0x00]);
+        f2[14..16].copy_from_slice(&[0x34, 0x00]);
+        f2[16..20].copy_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+
+        // Strict reassembler MUST reject this tail layout with 1 error.
+        let mut strict = Fiber0dFragments::new(false);
+        assert!(strict.feed(&f0).is_none());
+        assert!(strict.feed(&f1).is_none());
+        assert!(strict.feed(&f2).is_none());
+        assert_eq!(strict.errors, 1);
+
+        // Lenient reassembler MUST recover the exact 40-byte payload with 0 errors.
+        let mut lenient = Fiber0dFragments::new(true);
+        assert!(lenient.feed(&f0).is_none());
+        assert!(lenient.feed(&f1).is_none());
+        let frame = lenient.feed(&f2).expect("lenient tail must reassemble 40-byte frame");
+        assert_eq!(&frame[0..16], &f0[4..20]);
+        assert_eq!(&frame[16..32], &f1[4..20]);
+        assert_eq!(&frame[32..40], &f2[4..12]);
+        assert_eq!(lenient.errors, 0);
+
+        // Full session test: pressing 0xF8 resets `fragments` yet MUST keep `lenient_tail = true`,
+        // and `hid:7:62` (0x3E) MUST track `voice_key_held` and stay suppressed in remote-mic mode.
+        let mut s = Fiber0dSession {
+            hid: HidReports::parse(FIBER0D_KEYBOARD_MAP).unwrap(),
+            use_remote_mic: true,
+            toggle_mode: false,
+            decoder: Some(G7221Decoder::new()),
+            fragments: Fiber0dFragments::new(true),
+            lenient_tail: true,
+            active: false,
+            ending: false,
+            voice_key_held: false,
+        };
+        let mut key_pkt = [0u8; 20];
+        key_pkt[..3].copy_from_slice(&[0x82, 0x03, 0x01]);
+        let start = s.feed(FIBER0D_VOICE_KEY_REPORT, &key_pkt);
+        assert_eq!(start.voice, Some(true));
+        assert_eq!(start.commands, vec![vec![0x01]]);
+
+        // Keyboard report reports 0x3E (hid:7:62): suppressed in remote-mic mode and marks held.
+        let kb_down = s.feed(1, &[0, 0, 0x3E, 0, 0, 0, 0, 0]);
+        assert!(kb_down.keys.is_empty());
+
+        // Feed the 3 fragments after press-reset: MUST decode 640 bytes PCM with 0 dropped frames.
+        let mut pcm = 0usize;
+        let mut drops = 0u32;
+        for frag in [f0, f1, f2] {
+            let ev = s.feed(FIBER0D_VOICE_FRAME_REPORT, &frag);
+            pcm += ev.pcm_16k.len();
+            drops += ev.dropped_frames;
+        }
+        assert_eq!(pcm, 640);
+        assert_eq!(drops, 0);
+
+        // 20.8 s firmware stream cap (`82 03 00` while 0x3E is still held): reopens AND keeps lenient_tail!
+        key_pkt[2] = 0x00;
+        let reopen = s.feed(FIBER0D_VOICE_KEY_REPORT, &key_pkt);
+        assert_eq!(reopen.commands, vec![vec![0x00], vec![0x01]]);
+        assert!(s.active && !s.ending);
+        let mut pcm2 = 0usize;
+        for frag in [f0, f1, f2] {
+            pcm2 += s.feed(FIBER0D_VOICE_FRAME_REPORT, &frag).pcm_16k.len();
+        }
+        assert_eq!(pcm2, 640, "reopened stream must retain lenient_tail");
+
+        // Releasing 0x3E on keyboard report ends the held take.
+        let kb_up = s.feed(1, &[0; 8]);
+        assert!(kb_up.keys.is_empty());
+        assert_eq!(kb_up.commands, vec![vec![0x00]]);
+        assert!(s.ending);
+        assert_eq!(s.finish_voice().voice, Some(false));
+
+        // Switching to PC mic passes `hid:7:62` through as a normal key.
+        let _ = s.set_use_remote_mic(false);
+        let pc_down = s.feed(1, &[0, 0, 0x3E, 0, 0, 0, 0, 0]);
+        assert_eq!(pc_down.keys, vec![("hid:7:62".to_string(), true)]);
     }
 
     #[test]

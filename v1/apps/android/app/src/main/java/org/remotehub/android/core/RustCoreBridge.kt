@@ -23,6 +23,7 @@ data class CoreFrameOutput(
 interface MobileCoreBridge {
     fun registerUsbHidDescriptor(interfaceNum: Int, descriptor: ByteArray)
     fun feedUsbKeyReport(interfaceNum: Int, packet: ByteArray): List<KeyEdge>
+    fun initUsb0416(productId: Int) {}
     fun usb0416ReadyFrame(): ByteArray
     fun feedUsb0416Voice(packet: ByteArray, nowMs: Long): CoreFrameOutput
     fun usb0416SetVoice(active: Boolean, nowMs: Long): CoreFrameOutput

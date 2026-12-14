@@ -1,7 +1,7 @@
 /* Deterministic USB fixture for v1 native/Capture.c (ported from v0.3.1 desktop/native/tests).
  * No link to libusb, root, launchd or real hardware.
  * Build: clang -std=c11 -I"$(brew --prefix libusb)/include/libusb-1.0" capture_test.c -o /tmp/capture_test
- * Run:   for s in 0 1 2 3 4 5 6 7 8 9 10 11 12 14 15 16 17 18 19 20 21 22 23 24 25 26; do /tmp/capture_test $s || echo FAIL $s; done */
+ * Run:   for s in 0 1 2 3 4 5 6 7 8 9 10 11 12 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28; do /tmp/capture_test $s || echo FAIL $s; done */
 #include <libusb.h>
 #include <assert.h>
 #include <fcntl.h>
@@ -16,6 +16,7 @@ static int scenario, stage, reads, detached, restored, claims, releases, stops, 
 static int descriptor_reads;
 static int ready_syncs, vendor_sent, idle_attempts, announced, announce_acks, handshake_before_ack, halts_cleared, stalled;
 static int xfda_filler_sent, xfda_release_sent, xfda_late_filler_sent, keepalive_attempts, vendor_requests_out, start_acks_out;
+static int hb_0601_out, xfrb_end_sent, xfrb_ack_sent, bounce_vendor_sent;
 static double ticks;
 static struct libusb_transfer *pending_transfers[16];
 static int cancel_requested[16], allocations, freed, submitted, cancelled;
@@ -28,7 +29,7 @@ static int fixture_clock(clockid_t kind, struct timespec *t) {
     if (scenario == 20 && reads <= 15) step = 20;
     else if (scenario == 7) step = 0.3;
     else if (scenario == 18 && stage == 3) step = 61;
-    else if (scenario == 24 && audio >= 3) step = 0.2;
+    else if ((scenario == 24 || scenario == 28) && audio >= 3) step = 0.2;
     else if (scenario == 25 && stage >= 1) step = audio < 5 ? 0.22 : 0.2;
     else if (scenario == 26 && stage == 3 && audio == 0) step = 0.35;
     ticks += step;
@@ -37,7 +38,7 @@ static int fixture_clock(clockid_t kind, struct timespec *t) {
 static ssize_t fixture_read(int fd, void *buffer, size_t size) {
     (void)fd; (void)size; reads++;
     if (reads == 1 && scenario != 14 && scenario != 15 && scenario != 19 && scenario != 20 && scenario != 21
-        && scenario != 24 && scenario != 25) {
+        && scenario != 24 && scenario != 25 && scenario != 27 && scenario != 28) {
         *(char *)buffer = 'S'; return 1;
     }
     if ((scenario == 3 || scenario == 15) && reads == 2) { *(char *)buffer = 'T'; return 1; }
@@ -67,7 +68,13 @@ static struct libusb_config_descriptor configuration;
 int libusb_init(libusb_context **ctx) { *ctx = (void *)1; return 0; }
 void libusb_exit(libusb_context *ctx) { (void)ctx; }
 libusb_device_handle *libusb_open_device_with_vid_pid(libusb_context *ctx, uint16_t v, uint16_t p) {
-    (void)ctx; assert(v == 0x0416 && p == 0x0602); return (void *)2;
+    (void)ctx;
+    if (scenario == 27) {
+        if (v == 0x0416 && p == 0x0602) return NULL;
+        assert(v == 0x0416 && p == 0x0601);
+        return (void *)2;
+    }
+    assert(v == 0x0416 && p == 0x0602); return (void *)2;
 }
 libusb_device *libusb_get_device(libusb_device_handle *h) { (void)h; return (void *)3; }
 void libusb_close(libusb_device_handle *h) { (void)h; }
@@ -75,7 +82,7 @@ int libusb_get_active_config_descriptor(libusb_device *d, struct libusb_config_d
     (void)d;
     if (scenario == 4) hid_descriptor[7] = 0; // reject zero report length before capture
     for (int i = 0; i < 5; ++i) {
-        int is_xfda = (scenario == 24 || scenario == 25);
+        int is_xfda = (scenario == 24 || scenario == 25 || scenario == 27 || scenario == 28);
         endpoints[i].bEndpointAddress = i == 3 ? (is_xfda ? 0x82 : 0x84)
             : (is_xfda && i == 1) ? 0x85 : (0x81 + i);
         endpoints[i].bmAttributes = 3; endpoints[i].wMaxPacketSize = i == 3 ? 64 : 8;
@@ -86,7 +93,9 @@ int libusb_get_active_config_descriptor(libusb_device *d, struct libusb_config_d
     }
     // Voice IN + OUT must be contiguous.
     endpoints[5] = endpoints[4]; interfaces[4].endpoint = &endpoints[5];
-    if (scenario == 24 || scenario == 25) {
+    if (scenario == 27) {
+        endpoints[4].bEndpointAddress = 0x03; endpoints[4].bmAttributes = 2; endpoints[4].wMaxPacketSize = 64;
+    } else if (scenario == 24 || scenario == 25 || scenario == 28) {
         endpoints[4].bEndpointAddress = 0x03; endpoints[4].bmAttributes = 3; endpoints[4].wMaxPacketSize = 64;
     } else {
         endpoints[4].bEndpointAddress = 0x05; endpoints[4].bmAttributes = 2; endpoints[4].wMaxPacketSize = 64;
@@ -128,14 +137,15 @@ static int handle_voice_out(unsigned char ep, unsigned char *data, int len, int 
     if (data[0] == 5) { assert(data[1] == 0 && data[2] == 1 && data[3] == 1); announce_acks++; *count = 64; return 0; }
     if (announced && !announce_acks && data[1] == 0x82) handshake_before_ack = 1;
     if (data[1] == 0x82 && data[2] == 1) vendor_requests_out++;
+    if (data[1] == 7 && data[2] == 5) { if (!stage && !hb_0601_out) ready_syncs++; hb_0601_out++; }
     if (data[1] == 10) keepalive_attempts++;
-    if (data[1] == 8) { if (!stage) ready_syncs++; stage = 1; }
+    if (data[1] == 8) { assert(scenario != 27); if (!stage) ready_syncs++; stage = 1; }
     if (data[1] == 1 && data[2]) { start_acks_out++; stage = 2; }
     if (data[1] == 1 && !data[2]) { stage = 0; stops++; }
     *count = 64; return 0;
 }
 int libusb_bulk_transfer(libusb_device_handle *h, unsigned char ep, unsigned char *data, int len, int *count, unsigned int timeout) {
-    (void)h; (void)timeout; assert(ep == 5);
+    (void)h; (void)timeout; assert(ep == 5 || (scenario == 27 && ep == 3));
     return handle_voice_out(ep, data, len, count);
 }
 int libusb_interrupt_transfer(libusb_device_handle *h, unsigned char ep, unsigned char *data, int len, int *count, unsigned int timeout) {
@@ -210,10 +220,11 @@ int libusb_handle_events_timeout(libusb_context *ctx, struct timeval *wait) {
             memset(data, 0, 64); data[0] = 1; data[1] = 0x82; data[2] = 3; length = 3; vendor_sent = 1;
         } else if ((scenario == 16 || scenario == 17 || scenario == 19) && t->endpoint == 0x84 && audio == 1 && !remote_ended) {
             memset(data, 0, 64); data[0] = 1; data[1] = 0x86; data[3] = 0x13; length = 4; remote_ended = 1;
-        } else if ((scenario == 24 || scenario == 25) && t->endpoint == 0x82) {
+        } else if ((scenario == 24 || scenario == 25 || scenario == 28) && t->endpoint == 0x82) {
             // XFDA400_B timeline: 01 82 03 ... 01 press -> NO 01 08 / 01 01 acks -> leading
             // 0xFFFFFFFF filler -> 3 real audio frames -> silence (>450 ms) -> trailing filler
             // + late 01 82 03 ... 00 release packet (which must NOT re-trigger a handshake).
+            // Scenario 28 injects a bounced 01 82 03 ... 01 00 78 mid-take and verifies ACK.
             memset(data, 0, 64);
             if (!vendor_sent) {
                 data[0] = 1; data[1] = 0x82; data[2] = 3; data[6] = 1; data[8] = 0x78;
@@ -222,6 +233,9 @@ int libusb_handle_events_timeout(libusb_context *ctx, struct timeval *wait) {
                 data[0] = 1; data[1] = 0x81;
                 memset(data + 3, 0xff, 61);
                 length = 64; xfda_filler_sent = 1;
+            } else if (scenario == 28 && stage >= 1 && audio == 1 && !bounce_vendor_sent) {
+                data[0] = 1; data[1] = 0x82; data[2] = 3; data[6] = 1; data[8] = 0x78;
+                length = 64; bounce_vendor_sent = 1;
             } else if (stage >= 1 && audio < (scenario == 25 ? 5 : 3)) {
                 data[0] = 1; data[1] = 0x81; data[46] = (unsigned char)(212 + audio);
                 length = 64; audio++;
@@ -232,6 +246,28 @@ int libusb_handle_events_timeout(libusb_context *ctx, struct timeval *wait) {
             } else if (stage == 0 && xfda_late_filler_sent && !xfda_release_sent) {
                 data[0] = 1; data[1] = 0x82; data[2] = 3; data[6] = 0;
                 length = 64; xfda_release_sent = 1;
+            } else continue;
+        } else if (scenario == 27 && t->endpoint == 0x82) {
+            // 0416:0601 (XFRB303): 01 82 03 [6]=1 -> host sends 01 82 01 + 01 01 01 (no 01 08) ->
+            // dev acks 01 01 01 00 -> 3 audio frames -> 01 82 03 [6]=0 release -> host sends 01 82 01 + 01 01 00 ->
+            // dev sends explicit end 01 81 00 FF.
+            memset(data, 0, 64);
+            if (!vendor_sent) {
+                data[0] = 1; data[1] = 0x82; data[2] = 3; data[6] = 1;
+                length = 64; vendor_sent = 1;
+            } else if (stage == 2 && !xfrb_ack_sent) {
+                data[0] = 1; data[1] = 1; data[2] = 1; data[3] = 0;
+                length = 64; xfrb_ack_sent = 1; stage = 3;
+            } else if (stage == 3 && audio < 3) {
+                data[0] = 1; data[1] = 0x81; data[2] = 1;
+                memset(data + 46, 0xff, 4); // must NOT be dropped as 0602 filler
+                length = 64; audio++;
+            } else if (stage == 3 && audio == 3 && !xfda_release_sent) {
+                data[0] = 1; data[1] = 0x82; data[2] = 3; data[6] = 0;
+                length = 64; xfda_release_sent = 1;
+            } else if (xfda_release_sent && !xfrb_end_sent) {
+                data[0] = 1; data[1] = 0x81; data[2] = 0; data[3] = 0xff;
+                length = 64; xfrb_end_sent = 1;
             } else continue;
         } else if (scenario == 26 && t->endpoint == 0x84 && stage) {
             // XFDAG01_B normal handshake with 0.7 s delay before first audio (must NOT be killed
@@ -288,5 +324,9 @@ int main(int argc, char **argv) {
     if (scenario == 25) assert(!rc && vendor_requests_out == 1 && start_acks_out == 1 && keepalive_attempts == 1 && audio == 5 && stops == 1 && xfda_release_sent == 1);
     // XFDAG01_B normal handshake with delayed first audio (>0.45 s, <2.0 s) still streams.
     if (scenario == 26) assert(!rc && audio >= 2 && stops == 1);
+    // 0416:0601 (XFRB303) full lifecycle: 01 07 05 00 sync, 01 82 03 press/release ACK, 01 01 01/00 without 01 08, 01 81 00 FF end.
+    if (scenario == 27) assert(!rc && hb_0601_out >= 1 && vendor_requests_out == 2 && start_acks_out == 1 && audio == 3 && stops == 1 && xfrb_end_sent == 1);
+    // XFDA400_B mid-take bounced 01 82 03 ... 01 00 78 must be ACKed with 01 82 01 00 without interrupting audio.
+    if (scenario == 28) assert(!rc && bounce_vendor_sent == 1 && vendor_requests_out == 2 && start_acks_out == 1 && audio == 3 && stops == 1);
     return 0;
 }

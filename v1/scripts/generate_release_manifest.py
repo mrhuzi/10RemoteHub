@@ -42,6 +42,14 @@ def detect_platform_key(filename: str) -> str | None:
         return "linux-x64"
     if lower.endswith(".deb") and ("arm64" in lower or "aarch64" in lower):
         return "linux-arm64"
+    if lower.endswith(".apk"):
+        if "universal" in lower:
+            return "android-universal"
+        if "arm64" in lower or "aarch64" in lower:
+            return "android-arm64"
+        if "armv7" in lower or "armeabi" in lower or "arm32" in lower:
+            return "android-armv7"
+        return "android"
     return None
 
 
@@ -53,6 +61,11 @@ def main() -> None:
     ap.add_argument("--release-url", default="", help="HTTPS release notes page URL")
     ap.add_argument("--notes", default="", help="Inline release notes text")
     ap.add_argument("--notes-file", default="", help="Optional UTF-8 markdown file with release notes")
+    ap.add_argument(
+        "--sums-name",
+        default="SHA256SUMS",
+        help="Checksum manifest filename to write (default: SHA256SUMS, or SHA256SUMS.txt)",
+    )
     ap.add_argument(
         "--sign-key",
         default="",
@@ -104,7 +117,7 @@ def main() -> None:
     if not platforms:
         raise SystemExit(f"No recognized installer artifacts found in {out_dir}")
 
-    sums_path = out_dir / "SHA256SUMS"
+    sums_path = out_dir / args.sums_name
     sums_path.write_text("\n".join(checksum_lines) + "\n", encoding="utf-8")
 
     manifest = {

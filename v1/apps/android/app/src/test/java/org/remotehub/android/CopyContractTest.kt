@@ -238,6 +238,60 @@ class CopyContractTest {
                 connectedRemoteName = "BT Remote",
             )
         )
+        // Android 9 (API 28) TV: plugged-in 2.4G USB receiver with non-English name MUST be recognized
+        val usbIds = setOf(RemoteAccessibilityService.usbVidPidKey(0x0416, 0x0602))
+        assertTrue(
+            RemoteAccessibilityService.isVerifiedExternalRemote(
+                apiLevel = 28,
+                isExternal = false,
+                isVirtual = false,
+                deviceId = 8,
+                deviceName = "Generic Chinese USB Dongle",
+                connectedRemoteName = "",
+                vendorId = 0x0416,
+                productId = 0x0602,
+                connectedUsbIds = usbIds,
+            )
+        )
+        // Even before UsbManager cache populates, non-SoC vendorId/productId on API 28 is external
+        assertTrue(
+            RemoteAccessibilityService.isVerifiedExternalRemote(
+                apiLevel = 28,
+                isExternal = false,
+                isVirtual = false,
+                deviceId = 8,
+                deviceName = "Custom Wireless Dongle",
+                connectedRemoteName = "",
+                vendorId = 0x0416,
+                productId = 0x0602,
+                connectedUsbIds = emptySet(),
+            )
+        )
+        // Android 9 TV built-in SoC keypads / CEC MUST remain excluded
+        assertFalse(
+            RemoteAccessibilityService.isVerifiedExternalRemote(
+                apiLevel = 28,
+                isExternal = false,
+                isVirtual = false,
+                deviceId = 5,
+                deviceName = "aml_keypad",
+                connectedRemoteName = "",
+                vendorId = 0x0001,
+                productId = 0x0001,
+            )
+        )
+        assertFalse(
+            RemoteAccessibilityService.isVerifiedExternalRemote(
+                apiLevel = 28,
+                isExternal = false,
+                isVirtual = false,
+                deviceId = 3,
+                deviceName = "cec_input",
+                connectedRemoteName = "",
+                vendorId = 0x1b8e,
+                productId = 0x0cec,
+            )
+        )
         // R9-09: Rejected initial press MUST NOT have its repeats consumed!
         val svc = RemoteAccessibilityService()
         val bound = setOf(19, 20)

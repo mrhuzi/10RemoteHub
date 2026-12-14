@@ -12,6 +12,11 @@ use thiserror::Error;
 
 pub const DEFAULT_UPDATE_FEED_URL: &str =
     "https://api.github.com/repos/yizhixiaoheigou/10RemoteHub/releases/latest";
+pub const OFFICIAL_SITE_DOWNLOAD_BASE: &str = "https://10remotehub.craftworklab.com/downloads/";
+pub const OFFICIAL_SITE_LATEST_FEED_URL: &str =
+    "https://10remotehub.craftworklab.com/downloads/latest.json";
+pub const OFFICIAL_GITHUB_RELEASE_DOWNLOAD_PREFIX: &str =
+    "https://github.com/yizhixiaoheigou/10RemoteHub/releases/download/";
 pub const DEFAULT_RELEASES_PAGE_URL: &str =
     "https://github.com/yizhixiaoheigou/10RemoteHub/releases";
 pub const MAX_MANIFEST_BYTES: usize = 2_000_000;
@@ -20,9 +25,72 @@ pub const MAX_MANIFEST_BYTES: usize = 2_000_000;
 pub const GITHUB_DOWNLOAD_MIRRORS: [&str; 3] =
     ["https://gh-proxy.com/", "https://ghfast.top/", "https://ghproxy.net/"];
 
-/// 下载顺序：先直连，只有 GitHub 的下载地址才追加代下载线路（自定义更新源和本机测试地址只直连）。
+fn is_safe_url_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg.len() <= 200
+        && !seg.contains('/')
+        && !seg.contains('\\')
+        && !seg.contains("..")
+        && !seg.bytes().any(|b| b.is_ascii_control() || b == b' ')
+}
+
+fn is_versionless_release_metadata(filename: &str) -> bool {
+    let lower = filename.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "sha256sums"
+            | "sha256sums.txt"
+            | "sha256sums.sig"
+            | "sha256sums.txt.sig"
+            | "checksums.txt"
+            | "latest.json"
+            | "latest.json.sig"
+    )
+}
+
+/// 将官方 GitHub Release 附件地址映射为官网 Cloudflare Pages 镜像地址：
+/// - 安装包本身文件名含版本号，映射为 `.../downloads/<filename>`；
+/// - `SHA256SUMS.txt` / `.sig` 等无版本号元数据按 tag 隔离到 `.../downloads/<tag>/<filename>`，
+///   避免发版瞬间官网尚未同步时把上一版的签名清单当作本版（此时返回 404，自动顺延到下一条线路）。
+pub fn official_site_download_url(url: &str) -> Option<String> {
+    let clean = url.split(['?', '#']).next()?;
+    let rest = clean.strip_prefix(OFFICIAL_GITHUB_RELEASE_DOWNLOAD_PREFIX)?;
+    let (tag, filename) = rest.split_once('/')?;
+    if !is_safe_url_segment(tag) || !is_safe_url_segment(filename) {
+        return None;
+    }
+    if is_versionless_release_metadata(filename) {
+        Some(format!("{OFFICIAL_SITE_DOWNLOAD_BASE}{tag}/{filename}"))
+    } else {
+        Some(format!("{OFFICIAL_SITE_DOWNLOAD_BASE}{filename}"))
+    }
+}
+
+/// 检查更新顺序：默认源先问 GitHub Releases API（避免漏检刚发的新版），失败或限流时自动回退到官网
+/// `latest.json`（同样强制通过内置公钥校验 `latest.json.sig`）。自定义源和本机测试源只请求自身。
+pub fn default_update_feed_sources(feed_url: &str) -> Vec<String> {
+    let trimmed = feed_url.trim();
+    if trimmed == DEFAULT_UPDATE_FEED_URL {
+        vec![
+            DEFAULT_UPDATE_FEED_URL.to_string(),
+            OFFICIAL_SITE_LATEST_FEED_URL.to_string(),
+        ]
+    } else {
+        vec![trimmed.to_string()]
+    }
+}
+
+/// 下载顺序：
+/// - 本项目官方 GitHub Release 附件：官网 Cloudflare Pages 优先 → GitHub 直连 → 三个公益代下载线路；
+/// - 其他 GitHub 地址：直连 → 三个公益代下载线路；
+/// - 自定义更新源与本机测试地址：只直连。
+/// 所有线路只转发字节，清单数字签名与安装包 SHA-256 校验逻辑完全不变。
 pub fn github_download_sources(url: &str) -> Vec<String> {
-    let mut out = vec![url.to_string()];
+    let mut out = Vec::with_capacity(2 + GITHUB_DOWNLOAD_MIRRORS.len());
+    if let Some(site_url) = official_site_download_url(url) {
+        out.push(site_url);
+    }
+    out.push(url.to_string());
     if url.starts_with("https://github.com/") {
         out.extend(GITHUB_DOWNLOAD_MIRRORS.iter().map(|m| format!("{m}{url}")));
     }

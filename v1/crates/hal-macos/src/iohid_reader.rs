@@ -68,7 +68,7 @@ pub fn shared_reader_pairs(
     learn: LearnFilter,
     learn_any_pairs: &[(u16, u16)],
 ) -> std::collections::BTreeSet<(u16, u16)> {
-    use remotehub_core::protocols::RECEIVER_0416_0602;
+    use remotehub_core::protocols::is_usb_0416_receiver;
     const APPLE_VENDOR_ID: u16 = 0x05AC;
     let candidates: Vec<(u16, u16)> = if learn.active {
         match learn.target_pair {
@@ -84,7 +84,7 @@ pub fn shared_reader_pairs(
     };
     candidates
         .into_iter()
-        .filter(|&pair| pair != RECEIVER_0416_0602 && pair != (0, 0))
+        .filter(|&(v, p)| !is_usb_0416_receiver(v, p) && (v, p) != (0, 0))
         .collect()
 }
 
@@ -194,7 +194,9 @@ mod native {
     fn learning(ctx: &CallbackCtx) -> bool {
         ctx.learn_filter.lock().is_ok_and(|g| g.active)
     }
-    use remotehub_core::protocols::RECEIVER_0416_0602;
+    use remotehub_core::protocols::{
+        RECEIVER_0416_0601, RECEIVER_0416_0602, is_usb_0416_receiver,
+    };
     use remotehub_core::source::{ChannelHealth, HealthCode, SourceStatus, TransportKind};
     use std::collections::BTreeMap;
     use std::ffi::c_void;
@@ -480,10 +482,10 @@ mod native {
                 if vid == 0 && pid == 0 {
                     continue;
                 }
-                let is_0416 = (vid, pid) == RECEIVER_0416_0602;
+                let is_0416 = is_usb_0416_receiver(vid, pid);
                 let page = device_u32_prop(dev, keys.primary_page).unwrap_or(0);
                 let usage = device_u32_prop(dev, keys.primary_usage).unwrap_or(0);
-                // Keep Keyboard (1/6), Keypad (1/7), Consumer (12/*), or known 0416:0602 receiver
+                // Keep Keyboard (1/6), Keypad (1/7), Consumer (12/*), or known 0416:0602 / 0416:0601 receiver
                 let is_remote_like = is_0416
                     || (page == 1 && matches!(usage, 6 | 7))
                     || page == 12
@@ -492,8 +494,10 @@ mod native {
                     continue;
                 }
                 let product = device_string_prop(dev, keys.product);
-                let name = if is_0416 {
+                let name = if (vid, pid) == RECEIVER_0416_0602 {
                     "专用 USB 接收器 (0416:0602)".to_string()
+                } else if (vid, pid) == RECEIVER_0416_0601 {
+                    "专用 USB 接收器 (0416:0601)".to_string()
                 } else if let Some(p) = product {
                     p
                 } else if transport == "蓝牙" {
@@ -576,7 +580,7 @@ mod native {
                 };
                 let vid = device_u16_prop(dev, keys.vid).unwrap_or(0);
                 let pid = device_u16_prop(dev, keys.pid).unwrap_or(0);
-                if (vid, pid) == (0, 0) || (vid, pid) == RECEIVER_0416_0602 || vid == APPLE_VENDOR_ID {
+                if (vid, pid) == (0, 0) || is_usb_0416_receiver(vid, pid) || vid == APPLE_VENDOR_ID {
                     continue;
                 }
                 let Some(parser) = device_data_prop(dev, descriptor_key)
@@ -1245,6 +1249,7 @@ mod pair_selection_tests {
     fn never_opens_the_helper_owned_receiver() {
         let conns = vec![
             conn(ConnectionTransport::Usb, 0x0416, 0x0602),
+            conn(ConnectionTransport::Usb, 0x0416, 0x0601),
             conn(ConnectionTransport::Bluetooth, 0x620A, 0x0407),
         ];
         let pairs = shared_reader_pairs(&conns, LearnFilter::default(), &[]);
@@ -1254,6 +1259,11 @@ mod pair_selection_tests {
             target_pair: Some((0x0416, 0x0602)),
         };
         assert!(shared_reader_pairs(&conns, learn_receiver, &[]).is_empty());
+        let learn_0601 = LearnFilter {
+            active: true,
+            target_pair: Some((0x0416, 0x0601)),
+        };
+        assert!(shared_reader_pairs(&conns, learn_0601, &[]).is_empty());
     }
 
     #[test]
